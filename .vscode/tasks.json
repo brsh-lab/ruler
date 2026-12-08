@@ -1,0 +1,188 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Launch BRSH Ruler",
+      "type": "shell",
+      "command": "./gui/launch.sh",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": ["$gcc"],
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated",
+        "clear": true
+      }
+    },
+    {
+      "label": "OU: Build",
+      "type": "process",
+      "command": "/usr/bin/make",
+      "args": [
+        "all"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "OU: Test",
+      "type": "process",
+      "command": "/usr/bin/make",
+      "args": [
+        "test"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "OU: Demo",
+      "type": "process",
+      "command": "/usr/bin/make",
+      "args": [
+        "demo"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "OU: Baseline QuadRemesh STL",
+      "type": "process",
+      "command": "${workspaceFolder}/build/ou-quadremesh",
+      "args": [
+        "${input:stlPath}",
+        "${workspaceFolder}/build/${input:outputName}",
+        "${input:quadCount}",
+        "0.25"
+      ],
+      "dependsOn": "OU: Build",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "OU: Direction field (diagnostic only)",
+      "type": "process",
+      "command": "${workspaceFolder}/build/ou-field",
+      "args": [
+        "${input:stlPath}",
+        "${workspaceFolder}/build/${input:outputName}",
+        "0",
+        "1",
+        "0"
+      ],
+      "dependsOn": "OU: Build",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "OU: Structured open patch",
+      "type": "process",
+      "command": "${workspaceFolder}/build/ou-patch",
+      "args": [
+        "${input:stlPath}",
+        "${workspaceFolder}/build/${input:outputName}",
+        "${input:seedX}",
+        "${input:seedY}",
+        "${input:seedZ}",
+        "${input:patchRadius}",
+        "${input:patchStep}",
+        "0",
+        "1",
+        "0"
+      ],
+      "dependsOn": "OU: Build",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "OU: Full STL to experimental STEP",
+      "type": "process",
+      "command": "python3",
+      "args": [
+        "${workspaceFolder}/tools/convert.py",
+        "${input:stlPath}",
+        "${workspaceFolder}/build/${input:outputName}",
+        "--quads",
+        "${input:quadCount}"
+      ],
+      "dependsOn": "OU: Build",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "stlPath",
+      "type": "promptString",
+      "description": "Absolute path to a closed binary STL"
+    },
+    {
+      "id": "outputName",
+      "type": "promptString",
+      "description": "New output base name (no extension, must not already exist)",
+      "default": "quad-test-01"
+    },
+    {
+      "id": "quadCount",
+      "type": "promptString",
+      "description": "Approximate target quad count",
+      "default": "6000"
+    },
+    {
+      "id": "seedX",
+      "type": "promptString",
+      "description": "Surface seed X in source coordinates, mm"
+    },
+    {
+      "id": "seedY",
+      "type": "promptString",
+      "description": "Surface seed Y in source coordinates, mm"
+    },
+    {
+      "id": "seedZ",
+      "type": "promptString",
+      "description": "Surface seed Z in source coordinates, mm"
+    },
+    {
+      "id": "patchRadius",
+      "type": "promptString",
+      "description": "Local chart face-graph radius, mm",
+      "default": "18"
+    },
+    {
+      "id": "patchStep",
+      "type": "promptString",
+      "description": "Nominal grid spacing, mm",
+      "default": "1.5"
+    }
+  ]
+}

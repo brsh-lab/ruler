@@ -1,0 +1,9 @@
+{
+  "folders": [{ "path": "." }],
+  "settings": {
+    "files.exclude": { "**/build": true },
+    "C_Cpp.default.cppStandard": "c++17",
+    "cmake.configureOnOpen": false,
+    "debug.showInStatusBar": "always"
+  }
+}

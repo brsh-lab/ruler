@@ -1,0 +1,32 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "▶ Launch BRSH Ruler",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "./gui/launch.sh; exit",
+      "cwd": "${workspaceFolder}",
+      "presentation": {
+        "order": 1
+      }
+    },
+    {
+      "name": "OU: Debug cube (CodeLLDB)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/ou-surface",
+      "args": [
+        "${workspaceFolder}/examples/cube.obj",
+        "${workspaceFolder}/build/debug-output.obj",
+        "2",
+        "limit"
+      ],
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "OU: Build",
+      "presentation": {
+        "order": 2
+      }
+    }
+  ]
+}
