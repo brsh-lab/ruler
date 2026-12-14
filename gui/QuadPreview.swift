@@ -1148,6 +1148,11 @@ final class ModelView: SCNView, NSTextFieldDelegate {
             let points = item.points.compactMap(project)
             guard points.count == item.points.count else { return nil }
             let ink = item.cutLine ? NSColor.systemRed : (item.reference ? NSColor.systemTeal : accent)
+            if let id = item.ctID, let label = item.ctLabel, points.count == 2 {
+                let mid = CGPoint(x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2)
+                badges.append(.init(id: id, name: label, point: mid, isMeasurement: true,
+                                     color: item.reference ? .systemTeal : .systemYellow))
+            }
             return .init(points: points, ink: ink.withAlphaComponent(item.muted ? 0.52 : 0.95),
                          width: item.muted ? 1.1 : 1.9, closed: item.closed, fill: item.fill)
         }

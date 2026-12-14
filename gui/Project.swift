@@ -84,6 +84,7 @@ struct ProjectManifest: Codable {
         var sourceRevision: UUID? = nil
     }
 
+    var ctPlan: CTPlan? = nil
     let version: Int
     let bodies: [Body]
     let mode: String

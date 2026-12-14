@@ -7,6 +7,7 @@ private typealias MeasureState<Value> = SwiftUI.State<Value>
 
 struct MeasureView: View {
     @ObservedObject var job: Conversion
+    @ObservedObject var dicom: DICOMWorkspace
     @AppStorage(InterfaceLanguage.preference) private var interfaceLanguage = InterfaceLanguage.english
     @StateObject private var camera = PreviewCamera()
     @MeasureState private var tool = Tool.select
@@ -245,6 +246,9 @@ struct MeasureView: View {
                         || tool == .screw && currentSection != nil ? pickSection : nil,
                     constructionPick: tool == .select || tool == .sphereCenters ? pickConstruction : nil,
                     planeMove: planeMotion == nil ? nil : movePlane, planeMoveCenter: planeMoveSceneCenter,
+                    cadOverlay: currentSection == nil ? job.measurementFrame.flatMap {
+                        dicom.ctOverlay(for: job, side: job.hasOriginalSTL ? .stl : .step, in: $0)
+                    } : nil,
                     paperFrame: job.measurementFrame)
         .alert(ui("Confirm STL Units"), isPresented: $confirmSTLUnits) {
             Button(ui("Use Millimetres")) { confirmedSTLRevision = pendingSTLRevision }

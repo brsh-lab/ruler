@@ -60,6 +60,28 @@ def test_workspace(directory):
     cylinder, cylinder_folder = run("cylinder", name="Cutter", values=[0, 0, 0, 2, 12])
     assert cylinder["bodies"]
     cutter = step(cylinder_folder, "Cutter")
+    start, end = [11, -7, 18], [14, -3, 30]
+    diameter = 6
+    trajectory, trajectory_dir = run("trajectoryCylinder", original, values=start + end + [diameter],
+                                     name="DICOM cylinder")
+    parent, solid = trajectory["bodies"]
+    assert parent["source"] == 0 and solid["source"] is None
+    length = cad.math.dist(start, end)
+    assert abs(solid["volume"] - cad.math.pi * (diameter / 2) ** 2 * length) < 1e-7
+    axis = [(b - a) / length for a, b in zip(start, end)]
+    extent = [(diameter / 2) * cad.math.sqrt(1 - component ** 2) for component in axis]
+    expected = ([min(a, b) - r for a, b, r in zip(start, end, extent)]
+                + [max(a, b) + r for a, b, r in zip(start, end, extent)])
+    assert cad.math.dist(solid["bounds"], expected) < 1e-6
+    _, standalone = run("export", step(trajectory_dir, "DICOM cylinder", 1))
+    assert len(cad.validated(cad.read_step(standalone / "export.step"))) == 1
+    try:
+        run("trajectoryCylinder", values=start + start + [diameter], name="Degenerate")
+    except cad.CADError as error:
+        assert str(error) == "dimensions"
+    else:
+        raise AssertionError("A zero-length trajectory produced a body")
+
     curved_section, _ = run("cutSection", cutter, values=[0, 0, 0, 0, 0, 1])
     assert sum(map(len, curved_section["sectionPaths"])) > 20
     assert all(abs(cad.math.hypot(x, y) - 2) < 1e-7 and abs(z) < 1e-7

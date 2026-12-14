@@ -8,6 +8,7 @@ private typealias CADState<Value> = SwiftUI.State<Value>
 struct CADView: View {
     @ObservedObject var job: Conversion
     @ObservedObject var cad: CADWorkspace
+    @ObservedObject var dicom: DICOMWorkspace
     @AppStorage(InterfaceLanguage.preference) private var language = InterfaceLanguage.english
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -619,6 +620,14 @@ struct CADView: View {
     }
 
     private var overlay: CADOverlay? {
+        guard let frame = coordinateFrame, job.ctPlan != nil,
+              let ct = dicom.ctOverlay(for: job, side: .step, in: frame) else { return editingOverlay }
+        var result = editingOverlay ?? CADOverlay()
+        result.paths += ct.paths
+        return result
+    }
+
+    private var editingOverlay: CADOverlay? {
         if let pendingTransform { return CADOverlay(transform: pendingTransform) }
         if tool.makesSolid { return modelingOverlay }
         let rings = CADAxis.allCases.map(CADHandle.ring)

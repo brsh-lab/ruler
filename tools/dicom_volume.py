@@ -82,7 +82,7 @@ def check_size(size, limit=MAX_IN_MEMORY_VOXELS):
         raise ValueError("size")
 
 
-def read(selection, uid, out):
+def series_files(selection, uid):
     paths = next((paths for candidate, paths in series_at(selection) if candidate == uid), None)
     if paths is None:
         raise ValueError("missing")
@@ -93,18 +93,21 @@ def read(selection, uid, out):
         raise ValueError("unsupported")
     dimensions = header.GetSize()
     stack_size = dimensions if len(paths) == 1 else (*dimensions[:2], len(paths))
-    check_size(stack_size, MAX_MAPPED_VOXELS)
-    window = preset_window(header)
-    if math.prod(stack_size) > MAX_IN_MEMORY_VOXELS:
-        if len(paths) == 1:
-            raise ValueError("size")
-        return stream_stack(paths, header, stack_size, window, out)
+    return paths, header, dimensions, stack_size
 
+
+def native_image(paths, header, dimensions, limit=MAX_IN_MEMORY_VOXELS):
     if len(paths) == 1:
         header.SetOutputPixelType(sitk.sitkFloat32)
         image = header.Execute()
         if image.GetDimension() == 2:
             image = sitk.JoinSeries(image)
+            if header.HasMetaDataKey("0020|0032") and header.HasMetaDataKey("0020|0037"):
+                orientation, origin = geometry(header)
+                x, y = orientation[:3], orientation[3:]
+                z = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+                image.SetOrigin(origin)
+                image.SetDirection(tuple(value for row in zip(x, y, z) for value in row))
     else:
         reader = sitk.ImageSeriesReader()
         reader.SetFileNames(paths)
@@ -112,18 +115,31 @@ def read(selection, uid, out):
         image = reader.Execute()
         # The reader warns but continues on irregular spacing.
         validate_stack(paths, image, dimensions)
-    check_size(image.GetSize())
+    check_size(image.GetSize(), limit)
     if not all(math.isfinite(x) and x > 0 for x in image.GetSpacing()):
         raise ValueError("unsupported")
 
     inverted = value(header, "photometric") == "MONOCHROME1"
     if inverted:
         image = restore_intensity(image, header)
+    return image, inverted
+
+
+def read(selection, uid, out):
+    paths, header, dimensions, stack_size = series_files(selection, uid)
+    check_size(stack_size, MAX_MAPPED_VOXELS)
+    window = preset_window(header)
+    if math.prod(stack_size) > MAX_IN_MEMORY_VOXELS:
+        if len(paths) == 1:
+            raise ValueError("size")
+        return stream_stack(paths, header, stack_size, window, out)
+    image, inverted = native_image(paths, header, dimensions)
     image = axial_grid(image)
     if window is None:
         window = default_window(*intensity_range(image), value(header, "modality"))
     sitk.WriteImage(image, str(out / "volume.mhd"), False)
-    return volume_header(header, image.GetSize(), image.GetSpacing(), image.GetOrigin(), window, inverted)
+    return volume_header(header, image.GetSize(), image.GetSpacing(), image.GetOrigin(),
+                         image.GetDirection(), window, inverted)
 
 
 def preset_window(header):
@@ -160,9 +176,9 @@ def default_window(low, high, modality):
     return (40, 400) if modality == "CT" else (0, 1000)
 
 
-def volume_header(header, size, spacing, origin, window, inverted):
+def volume_header(header, size, spacing, origin, direction, window, inverted):
     center, width = window
-    return dict(size=size, spacing=spacing, origin=origin, center=center, width=width,
+    return dict(size=size, spacing=spacing, origin=origin, direction=direction, center=center, width=width,
                 inverted=inverted, modality=value(header, "modality"),
                 calibrated=has_calibrated_spacing(header),
                 patientGeometry=header.HasMetaDataKey("0020|0032") and header.HasMetaDataKey("0020|0037"))
@@ -201,19 +217,22 @@ def stream_stack(paths, header, storage_size, window, out):
     if not dz > 0:
         raise ValueError("geometry")
 
-    storage_axes = [signed_axis(vector) for vector in
-                    (orientation[:3], orientation[3:], tuple(component / dz for component in step))]
+    storage_directions = (orientation[:3], orientation[3:], tuple(component / dz for component in step))
+    storage_axes = [signed_axis(vector) for vector in storage_directions]
     if {abs(axis) for axis in storage_axes} != {1, 2, 3}:
         raise ValueError("geometry")
     storage_spacing = (*header.GetSpacing()[:2], dz)
     if not all(value > 0 and math.isfinite(value) for value in storage_spacing):
         raise ValueError("geometry")
     size, spacing, origin = [0] * 3, [0.0] * 3, list(start)
-    for signed, count, distance in zip(storage_axes, storage_size, storage_spacing):
+    direction_columns = [None] * 3
+    for signed, count, distance, vector in zip(storage_axes, storage_size, storage_spacing, storage_directions):
         axis = abs(signed) - 1
         size[axis], spacing[axis] = count, distance
+        direction_columns[axis] = tuple(component if signed > 0 else -component for component in vector)
         if signed < 0:
-            origin[axis] -= (count - 1) * distance
+            origin = [base + component * (count - 1) * distance for base, component in zip(origin, vector)]
+    direction = tuple(value for row in zip(*direction_columns) for value in row)
 
     slice_bytes = storage_size[0] * storage_size[1] * 4
     if shutil.disk_usage(out).free < slice_bytes * (len(paths) + 1) + (64 << 20):
@@ -253,7 +272,7 @@ def stream_stack(paths, header, storage_size, window, out):
                 source.seek(0)
                 shutil.copyfileobj(source, target, 1 << 20)
 
-    result = volume_header(header, size, spacing, origin,
+    result = volume_header(header, size, spacing, origin, direction,
                            window or default_window(low, high, value(header, "modality")), inverted)
     result["storageAxes"] = storage_axes
     return result

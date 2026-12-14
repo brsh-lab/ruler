@@ -69,6 +69,8 @@ struct CADOverlay: Equatable {
         var muted = false
         var reference = false
         var cutLine = false
+        var ctID: UUID?
+        var ctLabel: String?
     }
 
     struct Surface: Equatable {
@@ -290,6 +292,7 @@ final class CADOverlayView: NSView {
         let id: UUID
         let name: String
         let point: CGPoint
+        var isMeasurement = false
         let color: NSColor
     }
     var badges: [Badge] = []
@@ -394,7 +397,7 @@ final class CADOverlayView: NSView {
     }
 
     func plane(at point: CGPoint) -> UUID? {
-        badges.reversed().first { badgeFrame($0).contains(point) }?.id
+        badges.reversed().first { !$0.isMeasurement && badgeFrame($0).contains(point) }?.id
     }
 
     private func badgeFrame(_ badge: Badge) -> CGRect {

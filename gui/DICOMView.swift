@@ -12,7 +12,129 @@ final class DICOMWorkspace: ObservableObject {
     @Published var position = SIMD3<Int>.zero
     @Published var displayWindow = DICOMWindow(center: 0, width: 1)
     @Published var lengths: [DICOMLength] = []
+    @Published var trajectories: [DICOMLength] = []
+    @Published var activeTrajectory: UUID?
+    @Published private var alignments: [UUID: [Conversion.Side: DICOMAlignment]] = [:]
     private var generation = UUID()
+    private var segmentationSession: CADWorker.Session?
+    @Published private(set) var segmentationStatus: String?
+
+    var canSegmentSpine: Bool {
+        !loading && segmentationStatus == nil && volume?.modality == "CT"
+            && volume?.calibrated == true && volume?.patientGeometry == true
+    }
+
+    func segmentSpine(deliver: @escaping (DICOMSegmentation.Output, String) -> Void) {
+        guard canSegmentSpine, let source, let seriesID = selected?.id else { return }
+        let session = CADWorker.Session()
+        segmentationSession = session
+        segmentationStatus = ui("Preparing high-resolution models…")
+        let progress: @Sendable (String) async -> Void = { [weak self] status in
+            await self?.segmentationStarted(session, status)
+        }
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                do {
+                    let output = try await DICOMSegmentation.run(source: source, seriesID: seriesID, session: session, progress: progress)
+                    return Result<DICOMSegmentation.Output, Error>.success(output)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard segmentationSession === session, !stopping else {
+                if segmentationSession === session {
+                    segmentationSession = nil
+                    segmentationStatus = nil
+                    stopping = false
+                }
+                if case .success(let output) = result { try? FileManager.default.removeItem(at: output.directory) }
+                return
+            }
+            segmentationSession = nil
+            segmentationStatus = nil
+            switch result {
+            case .success(let output): deliver(output, seriesID)
+            case .failure(CADIssue.cancelled): break
+            case .failure(let failure): error = failure.localizedDescription
+            }
+        }
+    }
+
+    private var stopping = false
+    private func segmentationStarted(_ session: CADWorker.Session, _ status: String) {
+        guard segmentationSession === session, !stopping else { return }
+        segmentationStatus = status
+    }
+
+    func cancelSegmentation() {
+        guard segmentationSession != nil, !stopping else { return }
+        stopping = true
+        segmentationSession?.cancel()
+        segmentationStatus = ui("Stopping segmentation…")
+    }
+
+    private func abandonSegmentation() {
+        stopping = false
+        segmentationSession?.cancel()
+        segmentationSession = nil
+        segmentationStatus = nil
+    }
+
+    func setAlignment(_ alignment: DICOMAlignment, for job: Conversion, side: Conversion.Side) {
+        alignments[job.documentID, default: [:]][side] = alignment
+    }
+
+    func alignment(for job: Conversion, side: Conversion.Side) -> DICOMAlignment? {
+        guard volume?.patientGeometry == true, volume?.calibrated == true,
+              matchesSegmentationSeries(job) else { return nil }
+        if job.ctPlan != nil { return side == .stl || job.dicomFormatsShareCoordinates ? .lps : nil }
+        let formats = alignments[job.documentID]
+        if let direct = formats?[side] { return direct }
+        if job.dicomFormatsShareCoordinates, let shared = formats?[side == .stl ? .step : .stl] {
+            return shared
+        }
+        guard side == .stl || job.dicomFormatsShareCoordinates else { return nil }
+        return job.dicomSTLHeaderAlignment
+    }
+
+    func matchesSegmentationSeries(_ job: Conversion) -> Bool {
+        guard let series = job.segmentationSeriesID else { return true }
+        guard selected?.id == series, let volume else { return false }
+        return job.ctPlan?.matches(series, volume) ?? true
+    }
+
+    var currentPlan: CTPlan? {
+        guard let volume, let id = selected?.id, volume.calibrated, volume.patientGeometry else { return nil }
+        return CTPlan(series: id, volume: volume, lengths: lengths, trajectories: trajectories)
+    }
+
+    func restoreLines(for job: Conversion) {
+        guard let saved = job.ctPlan, let volume, let id = selected?.id, saved.matches(id, volume) else { return }
+        lengths = saved.lines.filter { !$0.trajectory }.map(\.source)
+        trajectories = saved.lines.filter { $0.trajectory }.map(\.source)
+        if !trajectories.contains(where: { $0.id == activeTrajectory }) { activeTrajectory = trajectories.last?.id }
+    }
+
+    func syncLines(for job: Conversion) {
+        guard job.ctPlan != nil, matchesSegmentationSeries(job), let plan = currentPlan else { return }
+        job.ctPlan = plan
+    }
+
+    func ctOverlay(for job: Conversion, side: Conversion.Side, in frame: PreviewMesh.Frame) -> CADOverlay? {
+        if let plan = job.ctPlan {
+            guard selected == nil || matchesSegmentationSeries(job) else { return nil }
+            guard side == .stl || job.dicomFormatsShareCoordinates else { return nil }
+            return plan.overlay(frame: frame, alignment: .lps, active: activeTrajectory)
+        }
+        guard let alignment = alignment(for: job, side: side) else { return nil }
+        return currentPlan?.overlay(frame: frame, alignment: alignment, active: activeTrajectory)
+    }
+
+    private func resetPlanning() {
+        trajectories = []
+        activeTrajectory = nil
+        alignments = [:]
+    }
 
     func chooseSource() {
         let picker = NSOpenPanel()
@@ -41,6 +163,7 @@ final class DICOMWorkspace: ObservableObject {
                     selected = nil
                     volume = nil
                     lengths = []
+                    resetPlanning()
                 }
                 loading = false
             } catch { fail(error, token: token) }
@@ -61,6 +184,7 @@ final class DICOMWorkspace: ObservableObject {
     }
 
     func close() {
+        abandonSegmentation()
         generation = UUID()
         loading = false
         source = nil
@@ -68,10 +192,12 @@ final class DICOMWorkspace: ObservableObject {
         selected = nil
         volume = nil
         lengths = []
+        resetPlanning()
         error = nil
     }
 
     private func beginRequest() -> UUID {
+        abandonSegmentation()
         generation = UUID()
         loading = true
         error = nil
@@ -88,6 +214,7 @@ final class DICOMWorkspace: ObservableObject {
         position = decoded.size / SIMD3(repeating: 2)
         displayWindow = decoded.window
         lengths = []
+        resetPlanning()
         selected = series
         volume = decoded
     }
@@ -122,12 +249,37 @@ private enum DICOMWindowPreset: String, CaseIterable {
 
 struct DICOMView: View {
     @ObservedObject var workspace: DICOMWorkspace
+    @ObservedObject var job: Conversion
+    @ObservedObject var cad: CADWorkspace
+    let importModels: () -> Void
+    let openCAD: () -> Void
+
+    @WorkspaceState private var preferredSide = Conversion.Side.stl
+    @WorkspaceState private var diameterText = ""
+    @FocusState private var diameterFocused: Bool
+    @WorkspaceState private var buildError: String?
     @WorkspaceState private var activePlane = DICOMPlane.axial
     @WorkspaceState private var focusedPlane: DICOMPlane?
     @WorkspaceState private var tool = DICOMTool.browse
     @WorkspaceState private var showCursor = true
     @WorkspaceState private var showInspector = true
     @WorkspaceState private var resetID = UUID()
+
+    private var modelSide: Conversion.Side {
+        if job.dicomPreview(preferredSide) != nil { return preferredSide }
+        let other: Conversion.Side = preferredSide == .stl ? .step : .stl
+        return job.dicomPreview(other) == nil ? preferredSide : other
+    }
+
+    private var modelReady: Bool {
+        job.dicomPreview(modelSide) != nil && workspace.alignment(for: job, side: modelSide) != nil
+    }
+
+    private var diameter: Double? {
+        guard let value = Double(diameterText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")), value.isFinite, value > 1e-6 else { return nil }
+        return value
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -143,7 +295,14 @@ struct DICOMView: View {
                             }
                             HStack(spacing: 9) {
                                 tile(.sagittal, volume: volume)
-                                locator(volume)
+                                if job.source == nil {
+                                    locator(volume)
+                                } else {
+                                    DICOMModelPreview(workspace: workspace, job: job,
+                                                      side: Binding(get: { modelSide }, set: { preferredSide = $0 }),
+                                                      volume: volume, importModels: importModels,
+                                                      alignCursor: { chooseTool(.cursor) })
+                                }
                             }
                         }
                     }
@@ -186,16 +345,36 @@ struct DICOMView: View {
                 .allowsHitTesting(false)
             }
         }
+        .onChange(of: job.documentID, initial: true) { _, _ in workspace.restoreLines(for: job) }
+        .onChange(of: workspace.volume.map(ObjectIdentifier.init)) { _, _ in workspace.restoreLines(for: job) }
+        .onChange(of: job.loading) { _, busy in if !busy { workspace.restoreLines(for: job) } }
         .background(BodyShortcuts(undo: undoLength, keyDown: handleKey))
         .alert(ui("DICOM Viewer"), isPresented: Binding(get: { workspace.error != nil },
                                                        set: { if !$0 { workspace.error = nil } })) {
             Button(ui("OK"), role: .cancel) { workspace.error = nil }
         } message: { Text(workspace.error ?? "") }
-        .onChange(of: workspace.selected?.id) { _, _ in
+        .alert(ui("Trajectory Cylinder"), isPresented: Binding(get: { buildError != nil },
+                                                               set: { if !$0 { buildError = nil } })) {
+            Button(ui("OK"), role: .cancel) { buildError = nil }
+        } message: { Text(buildError ?? "") }
+        .onChange(of: job.sourcePreview.map { ObjectIdentifier($0.node) }, initial: true) { _, node in
+            if node != nil, job.segmentationSeriesID != nil, workspace.matchesSegmentationSeries(job) {
+                focusedPlane = nil
+                preferredSide = .stl
+            }
+        }
+        .onChange(of: modelReady, initial: true) { _, ready in
+            if ready && tool == .browse {
+                chooseTool(.trajectory)
+                showInspector = true
+            }
+        }
+        .onChange(of: workspace.volume.map(ObjectIdentifier.init)) { _, _ in
             activePlane = .axial
-            if tool == .length, workspace.volume?.calibrated != true { tool = .browse }
+            if !canUse(tool) { tool = .browse }
             focusedPlane = nil
             resetID = UUID()
+            diameterText = ""
         }
     }
 
@@ -221,11 +400,23 @@ struct DICOMView: View {
             .frame(height: 32)
             DICOMSliceView(volume: volume, plane: plane, position: workspace.position, displayWindow: workspace.displayWindow,
                            tool: tool, showCursor: showCursor, reset: resetID, lengths: workspace.lengths,
+                           trajectories: workspace.trajectories,
                            activate: { activePlane = plane },
                            step: { workspace.step(plane, by: $0) },
                            moveCursor: { workspace.position = $0 },
                            applyWindow: workspace.adjustWindow,
-                           addLength: { workspace.lengths.append($0) })
+                           addLine: { line, tool in
+                               if tool == .trajectory {
+                                   workspace.trajectories.append(line)
+                                   workspace.syncLines(for: job)
+                                   workspace.activeTrajectory = line.id
+                                   showInspector = true
+                                   diameterFocused = true
+                               } else {
+                                   workspace.lengths.append(line)
+                                   workspace.syncLines(for: job)
+                               }
+                           })
         }
         .background(Palette.panel)
         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -240,6 +431,8 @@ struct DICOMView: View {
             HStack {
                 Text(ui("3D Cursor Position")).font(.system(size: 12, weight: .semibold))
                 Spacer()
+                Button(ui("Import STL or STEP"), systemImage: "square.and.arrow.down", action: importModels)
+                    .buttonStyle(.borderless)
             }
             .padding(.horizontal, 10)
             .frame(height: 32)
@@ -288,7 +481,7 @@ struct DICOMView: View {
                     .buttonStyle(MatteButtonStyle(highlighted: tool == item, compact: true))
                     .help(item.title)
                     .accessibilityLabel(item.title)
-                    .disabled(item == .length && workspace.volume?.calibrated != true)
+                    .disabled(!canUse(item))
             }
             Divider().frame(height: 19)
             Button {
@@ -337,6 +530,10 @@ struct DICOMView: View {
     private func inspector(_ volume: DICOMVolume) -> some View {
         WorkspaceInspectorRail {
             WorkspaceInspectorCard {
+                if workspace.trajectories.isEmpty { planningPrompt }
+                else { trajectoryControls(volume) }
+            }
+            WorkspaceInspectorCard {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(ui("Series")).font(.headline)
                     seriesList
@@ -384,6 +581,7 @@ struct DICOMView: View {
                                 Spacer()
                                 Button(role: .destructive) {
                                     workspace.lengths.removeAll { $0.id == item.id }
+                                    workspace.syncLines(for: job)
                                 } label: { Image(systemName: "trash") }
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel(ui("Delete measurement"))
@@ -392,6 +590,107 @@ struct DICOMView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var planningPrompt: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(ui("Plan a Cylinder")).font(.headline)
+            if let status = workspace.segmentationStatus {
+                Text(status)
+            } else if job.loading {
+                Text(ui("Loading model…"))
+            } else if job.dicomPreview(modelSide) == nil {
+                Text(ui("Segment this CT or import its STL model."))
+                Button(ui("Import STL or STEP"), action: importModels).buttonStyle(.borderless)
+            } else if !workspace.matchesSegmentationSeries(job) {
+                Text(ui("Choose the segmentation for this CT series."))
+            } else if !modelReady {
+                Text(ui("Check that the STL comes from this CT."))
+                if modelSide == .stl, workspace.volume?.calibrated == true, workspace.volume?.patientGeometry == true {
+                    Button(ui("Use Slicer LPS Export")) {
+                        workspace.setAlignment(.lps, for: job, side: modelSide)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else {
+                Text(ui("Click two points on a slice, or drag to draw the axis."))
+                if tool != .trajectory {
+                    Button(ui("Draw Trajectory")) { chooseTool(.trajectory) }.buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .font(.callout)
+    }
+
+    private func trajectoryControls(_ volume: DICOMVolume) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(ui("Trajectories")).font(.headline)
+            ScrollView {
+                VStack(spacing: 3) {
+                    ForEach(Array(workspace.trajectories.enumerated()), id: \.element.id) { index, item in
+                        HStack(spacing: 5) {
+                            Button {
+                                workspace.activeTrajectory = item.id
+                                activePlane = item.plane
+                                if focusedPlane != nil { focusedPlane = item.plane }
+                                workspace.position[item.plane.rawValue] = item.slice
+                            } label: {
+                                Label(ui("Trajectory %ld · %@ mm", index + 1,
+                                         item.millimeters(in: volume).formatted(.number.precision(.fractionLength(1)))),
+                                      systemImage: workspace.activeTrajectory == item.id ? "largecircle.fill.circle" : "circle")
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                            Button(ui("Delete trajectory"), systemImage: "trash", role: .destructive) {
+                                removeTrajectory(item.id)
+                            }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: min(105, CGFloat(workspace.trajectories.count) * 25))
+            HStack {
+                Text(ui("Diameter (mm)"))
+                Spacer()
+                TextField(ui("Diameter (mm)"), text: $diameterText, prompt: Text(ui("Enter")))
+                    .labelsHidden().frame(width: 65).multilineTextAlignment(.trailing)
+                    .focused($diameterFocused)
+                    .onSubmit { createCylinder(volume) }
+            }
+            Button(ui("Create CAD Cylinder"), systemImage: "cylinder") { createCylinder(volume) }
+                .buttonStyle(.borderedProminent)
+                .disabled(!modelReady || diameter == nil || workspace.activeTrajectory == nil ||
+                          !job.canClose || workspace.loading || workspace.segmentationStatus != nil)
+            if !modelReady {
+                Text(ui("Align the 3D model to build a cylinder."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if cad.busy { ProgressView().controlSize(.small) }
+        }
+        .disabled(cad.busy)
+    }
+
+    private func removeTrajectory(_ id: UUID) {
+        workspace.trajectories.removeAll { $0.id == id }
+        workspace.syncLines(for: job)
+        if workspace.activeTrajectory == id { workspace.activeTrajectory = workspace.trajectories.last?.id }
+    }
+
+    private func createCylinder(_ volume: DICOMVolume) {
+        guard job.canClose, !workspace.loading, workspace.segmentationStatus == nil, modelReady,
+              let diameter, let index = workspace.trajectories.firstIndex(where: { $0.id == workspace.activeTrajectory }),
+              let alignment = workspace.alignment(for: job, side: modelSide) else { return }
+        let points = workspace.trajectories[index].modelEndpoints(in: volume, using: alignment)
+        let useSTEP = modelSide == .step || job.dicomFormatsShareCoordinates
+            || workspace.alignment(for: job, side: .step) == alignment
+        job.addDICOMCylinder(points, diameter: diameter, name: ui("Trajectory Cylinder %ld", index + 1),
+                             importSTEP: useSTEP) { success in
+            if success { openCAD() }
+            else { buildError = cad.status ?? CADIssue.message("invalid") }
         }
     }
 
@@ -406,8 +705,14 @@ struct DICOMView: View {
         }
     }
 
+    private func canUse(_ item: DICOMTool) -> Bool {
+        guard item.drawsLine else { return true }
+        return workspace.volume?.calibrated == true
+            && (item != .trajectory || workspace.volume?.patientGeometry == true)
+    }
+
     private func chooseTool(_ item: DICOMTool) {
-        guard item != .length || workspace.volume?.calibrated == true else { return }
+        guard canUse(item) else { return }
         tool = item
         if item == .cursor { showCursor = true }
     }
@@ -420,17 +725,23 @@ struct DICOMView: View {
     }
 
     private func undoLength() -> Bool {
+        if tool == .trajectory, let last = workspace.trajectories.last {
+            removeTrajectory(last.id)
+            return true
+        }
         guard !workspace.lengths.isEmpty else { return false }
         workspace.lengths.removeLast()
+        workspace.syncLines(for: job)
         return true
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        guard workspace.volume != nil,
+        guard workspace.volume != nil, !diameterFocused,
               event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return false }
         switch event.keyCode {
         case 12: chooseTool(.cursor)
         case 37: chooseTool(.length)
+        case 17: chooseTool(.trajectory)
         case 115: resetViews()
         case 126, 116: workspace.step(activePlane, by: event.keyCode == 116 ? 10 : 1)
         case 125, 121: workspace.step(activePlane, by: event.keyCode == 121 ? -10 : -1)

@@ -16,7 +16,7 @@ struct DICOMSeries: Decodable, Identifiable {
     }
 }
 
-enum DICOMPlane: Int, CaseIterable, Identifiable {
+enum DICOMPlane: Int, Codable, CaseIterable, Identifiable {
     case axial = 2, coronal = 1, sagittal = 0
 
     var id: Self { self }
@@ -67,12 +67,14 @@ struct DICOMHeader: Decodable {
     let calibrated: Bool
     let patientGeometry: Bool
     let storageAxes: [Int]?
+    let direction: [Double]?
 }
 
 final class DICOMVolume: @unchecked Sendable {
     let size: SIMD3<Int>
     let spacing: SIMD3<Double>
     let origin: SIMD3<Double>
+    private let direction: simd_double3x3
     let window: DICOMWindow
     let modality: String
     let calibrated: Bool
@@ -105,6 +107,15 @@ final class DICOMVolume: @unchecked Sendable {
             count *= header.size[axis]
         }
         guard pixels.count == count * MemoryLayout<Float>.size else { throw DICOMFailure(code: "read") }
+        if let values = header.direction {
+            guard values.count == 9, values.allSatisfy(\.isFinite) else { throw DICOMFailure(code: "read") }
+            direction = simd_double3x3(rows: [
+                SIMD3(values[0], values[1], values[2]), SIMD3(values[3], values[4], values[5]),
+                SIMD3(values[6], values[7], values[8])
+            ])
+        } else {
+            direction = matrix_identity_double3x3
+        }
         strides = stride
         firstVoxel = offset
         size = SIMD3(header.size[0], header.size[1], header.size[2])
@@ -153,7 +164,25 @@ final class DICOMVolume: @unchecked Sendable {
     }
 
     func coordinates(_ index: SIMD3<Int>) -> SIMD3<Double> {
-        origin + spacing * SIMD3(Double(index.x), Double(index.y), Double(index.z))
+        physicalPoint(SIMD3(Double(index.x), Double(index.y), Double(index.z)))
+    }
+    func coordinates(_ point: CGPoint, on plane: DICOMPlane, slice: Int) -> SIMD3<Double> {
+        var index = SIMD3<Double>.zero
+        index[plane.rawValue] = Double(slice)
+        index[plane.horizontal] = point.x
+        index[plane.vertical] = plane.descending ? Double(size[plane.vertical] - 1) - point.y : point.y
+        return physicalPoint(index)
+    }
+
+    func nearestVoxel(to point: SIMD3<Double>) -> SIMD3<Int>? {
+        let index = direction.inverse * (point - origin) / spacing
+        guard (0..<3).allSatisfy({ index[$0].isFinite && index[$0] >= -0.5
+            && index[$0] <= Double(size[$0]) - 0.5 }) else { return nil }
+        return SIMD3((0..<3).map { min(size[$0] - 1, max(0, Int(index[$0].rounded()))) })
+    }
+
+    private func physicalPoint(_ index: SIMD3<Double>) -> SIMD3<Double> {
+        origin + direction * (spacing * index)
     }
 }
 

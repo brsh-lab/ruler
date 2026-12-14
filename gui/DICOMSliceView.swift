@@ -2,7 +2,9 @@ import AppKit
 import SwiftUI
 
 enum DICOMTool: String, CaseIterable {
-    case browse, cursor, window, pan, zoom, length
+    case browse, cursor, window, pan, zoom, length, trajectory
+
+    var drawsLine: Bool { self == .length || self == .trajectory }
 
     var title: String {
         switch self {
@@ -12,6 +14,7 @@ enum DICOMTool: String, CaseIterable {
         case .pan: ui("Pan")
         case .zoom: ui("Zoom")
         case .length: ui("Length")
+        case .trajectory: ui("Trajectory")
         }
     }
 
@@ -23,12 +26,13 @@ enum DICOMTool: String, CaseIterable {
         case .pan: "hand.raised"
         case .zoom: "magnifyingglass"
         case .length: "ruler"
+        case .trajectory: "point.topleft.down.to.point.bottomright.filled.curvepath"
         }
     }
 }
 
-struct DICOMLength: Identifiable {
-    let id = UUID()
+struct DICOMLength: Identifiable, Codable, Equatable {
+    var id = UUID()
     let plane: DICOMPlane
     let slice: Int
     let start: CGPoint
@@ -49,11 +53,12 @@ struct DICOMSliceView: NSViewRepresentable {
     let showCursor: Bool
     let reset: UUID
     let lengths: [DICOMLength]
+    let trajectories: [DICOMLength]
     let activate: () -> Void
     let step: (Int) -> Void
     let moveCursor: (SIMD3<Int>) -> Void
     let applyWindow: (Double, Double) -> Void
-    let addLength: (DICOMLength) -> Void
+    let addLine: (DICOMLength, DICOMTool) -> Void
 
     func makeNSView(context: Context) -> SliceCanvas { SliceCanvas() }
     func updateNSView(_ canvas: SliceCanvas, context: Context) { canvas.configure(self) }
@@ -145,7 +150,10 @@ struct DICOMSliceView: NSViewRepresentable {
             for length in c.lengths where length.plane == c.plane && length.slice == c.position[c.plane.rawValue] {
                 draw(length, in: c)
             }
-            if let draft { draw(draft, in: c) }
+            for line in c.trajectories where line.plane == c.plane && line.slice == c.position[c.plane.rawValue] {
+                draw(line, in: c, color: .systemTeal)
+            }
+            if let draft { draw(draft, in: c, color: action == .trajectory ? .systemTeal : .systemYellow) }
             else if let firstLength {
                 let point = fromSlice(firstLength, in: c)
                 NSColor.systemYellow.setFill()
@@ -183,19 +191,20 @@ struct DICOMSliceView: NSViewRepresentable {
             text.draw(in: rect)
         }
 
-        private func draw(_ length: DICOMLength, in c: DICOMSliceView) {
+        private func draw(_ length: DICOMLength, in c: DICOMSliceView, color: NSColor = .systemYellow) {
             let p = fromSlice(length.start, in: c), q = fromSlice(length.end, in: c)
-            line(p, q, .systemYellow)
-            NSColor.systemYellow.setFill()
+            line(p, q, color)
+            color.setFill()
             for endpoint in [p, q] {
                 NSBezierPath(ovalIn: CGRect(x: endpoint.x - 2, y: endpoint.y - 2, width: 4, height: 4)).fill()
             }
             let label = ui("%@ mm", length.millimeters(in: c.volume).formatted(.number.precision(.fractionLength(1))))
-            badge(label, at: CGPoint(x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 - 12), color: .systemYellow)
+            badge(label, at: CGPoint(x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 - 12), color: color)
         }
 
         private func begin(_ event: NSEvent, tool: DICOMTool) {
-            guard let c = configuration, tool != .length || c.volume.calibrated else { return }
+            guard let c = configuration, !tool.drawsLine || c.volume.calibrated,
+                  tool != .trajectory || c.volume.patientGeometry else { return }
             window?.makeFirstResponder(self)
             c.activate()
             last = convert(event.locationInWindow, from: nil)
@@ -233,7 +242,7 @@ struct DICOMSliceView: NSViewRepresentable {
                 needsDisplay = true
             case .zoom:
                 setZoom(exp(-dy / 160), at: dragStart)
-            case .length:
+            case .length, .trajectory:
                 if let p0 = firstLength ?? toSlice(dragStart, in: c), let p1 = toSlice(p, in: c) {
                     draft = DICOMLength(plane: c.plane, slice: c.position[c.plane.rawValue], start: p0, end: p1)
                     needsDisplay = true
@@ -244,11 +253,13 @@ struct DICOMSliceView: NSViewRepresentable {
 
         private func finish(_ event: NSEvent) {
             defer { action = nil }
-            guard action == .length, let c = configuration else { return }
+            guard let action, action.drawsLine, action == configuration?.tool, let c = configuration else { return }
             let point = convert(event.locationInWindow, from: nil)
             if let p = toSlice(point, in: c) {
                 if let p0 = firstLength ?? (hypot(point.x - dragStart.x, point.y - dragStart.y) > 3 ? toSlice(dragStart, in: c) : nil) {
-                    if p0 != p { c.addLength(DICOMLength(plane: c.plane, slice: c.position[c.plane.rawValue], start: p0, end: p)) }
+                    if p0 != p {
+                        c.addLine(DICOMLength(plane: c.plane, slice: c.position[c.plane.rawValue], start: p0, end: p), action)
+                    }
                     firstLength = nil
                 } else {
                     firstLength = p

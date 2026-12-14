@@ -5,18 +5,27 @@ import UniformTypeIdentifiers
 
 private let stlType = UTType(filenameExtension: "stl") ?? .data
 private let stepType = UTType(filenameExtension: "step") ?? .data
-private let modelTypes = [stlType, stepType, UTType(filenameExtension: "stp") ?? stepType]
+private let modelExtensions: Set<String> = ["stl", "step", "stp"]
+
+private final class ModelImportFilter: NSObject, NSOpenSavePanelDelegate {
+    func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            || modelExtensions.contains(url.pathExtension.lowercased())
+    }
+}
 private let objType = UTType(filenameExtension: "obj") ?? .data
 
 @main
 struct RulerApp: App {
     @AppStorage(InterfaceLanguage.preference) private var language = InterfaceLanguage.english
 
+    @AppStorage("darkTheme") private var darkTheme = true
+
     var body: some Scene {
         WindowGroup(Brand.name) {
             ModelWorkspace()
                 .frame(minWidth: 760, minHeight: 540)
-                .preferredColorScheme(.light)
+                .preferredColorScheme(darkTheme ? .dark : .light)
                 .tint(Palette.accent)
                 .environment(\.locale, language.locale)
                 .background(BrandWindowTitle())
@@ -27,6 +36,7 @@ struct RulerApp: App {
                 Button(language.text("About BRSH Ruler"), action: Brand.showAbout)
             }
             CommandGroup(after: .appInfo) {
+                Toggle(language.text("Dark Theme"), isOn: $darkTheme)
                 Menu(language.text("Language")) {
                     ForEach(InterfaceLanguage.allCases, id: \.rawValue) { choice in
                         Button {
@@ -44,14 +54,23 @@ struct RulerApp: App {
 }
 
 enum Palette {
-    static let canvas = NSColor(srgbRed: 0.96, green: 0.944, blue: 0.916, alpha: 1)
-    static let window = NSColor(srgbRed: 0.978, green: 0.968, blue: 0.950, alpha: 1)
+    private static func adaptive(_ light: Int, _ dark: Int) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255,
+                           green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        }
+    }
+    static let canvas = adaptive(0xf5f1ea, 0x191c21)
+    static let window = adaptive(0xf9f7f2, 0x202328)
     static let chrome = Color(nsColor: window)
-    static let panel = Color(red: 1, green: 0.992, blue: 0.977)
-    static let button = Color(red: 0.936, green: 0.914, blue: 0.880)
-    static let border = Color(red: 0.29, green: 0.21, blue: 0.14).opacity(0.16)
-    static let ink = Color(red: 0.18, green: 0.145, blue: 0.115)
-    static let accent = Color(red: 0.73, green: 0.27, blue: 0.055)
+    static let panel = Color(nsColor: adaptive(0xfffdf9, 0x292d33))
+    static let button = Color(nsColor: adaptive(0xefe9e0, 0x383e46))
+    static let border = Color(nsColor: adaptive(0x4a3624, 0xffffff)).opacity(0.16)
+    static let textColor = adaptive(0x2e251d, 0xf3f4f6)
+    static let ink = Color(nsColor: textColor)
+    static let accent = Color(nsColor: adaptive(0xba450e, 0xe36c30))
 }
 
 struct WorkspaceDock<Content: View>: View {
@@ -301,9 +320,9 @@ private struct ModelWorkspace: View {
             } else if ["dcm", "dicom", "ima"].contains(url.pathExtension.lowercased()) {
                 mode = .dicom
                 dicom.open(url)
-            } else if ["stl", "step", "stp"].contains(url.pathExtension.lowercased()) {
+            } else if modelExtensions.contains(url.pathExtension.lowercased()) {
                 tabs.open([url])
-                if mode == nil || mode == .dicom { mode = availableModules.first(where: { $0 != .dicom }) ?? .convert }
+                if mode == nil { mode = availableModules.first(where: { $0 != .dicom }) ?? .convert }
             }
         }
     }
@@ -312,7 +331,7 @@ private struct ModelWorkspace: View {
         let inDICOM = mode == .dicom
         return WorkspaceFileActions(
             open: openProject, importModels: importModels, document: job,
-            canSave: !inDICOM && job.canSaveProject,
+            canSave: (!inDICOM || job.ctPlan != nil) && job.canSaveProject,
             canExportModel: !inDICOM && job.canExportModel,
             canExportSelected: !inDICOM && job.canExportSelectedModel,
             openDICOM: inDICOM ? { dicom.chooseSource() } : nil
@@ -445,16 +464,48 @@ private struct ModelWorkspace: View {
             .menuStyle(.borderlessButton).fixedSize().disabled(!job.canClose)
 
             if mode == .dicom {
+                if !tabs.documents.isEmpty {
+                    Menu {
+                        ForEach(tabs.documents) { document in
+                            Button(document.documentName, systemImage: document === job ? "checkmark" : "cube") {
+                                tabs.selected = ObjectIdentifier(document)
+                            }
+                        }
+                    } label: {
+                        Text(job.documentName).lineLimit(1).truncationMode(.middle).frame(maxWidth: 150)
+                    }
+                    .menuStyle(.borderlessButton).disabled(!job.canClose)
+                }
                 if let title = dicom.selected?.title {
                     Text(title).lineLimit(1).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
+                if let status = dicom.segmentationStatus {
+                    ProgressView().controlSize(.small)
+                    Text(status).lineLimit(1).foregroundStyle(.secondary)
+                    Button(ui("Stop"), action: dicom.cancelSegmentation).buttonStyle(MatteButtonStyle())
+                } else if job.loading && job.segmentationSeriesID != nil {
+                    ProgressView().controlSize(.small)
+                    Text(ui("Loading model…"))
+                } else if dicom.volume != nil {
+                    if job.segmentationSeriesID != nil, dicom.matchesSegmentationSeries(job), job.sourcePreview != nil {
+                        Text(ui("Vertebrae · %ld models", job.sourceFiles.count)).font(.caption)
+                    }
+                    Button(ui("Segmentation"), systemImage: "figure.stand") {
+                        dicom.segmentSpine { output, series in
+                            self.mode = .dicom
+                            tabs.openSegmentation(output, series: series, plan: dicom.currentPlan)
+                        }
+                    }
+                    .buttonStyle(MatteButtonStyle(highlighted: job.source == nil))
+                    .disabled(!dicom.canSegmentSpine || !job.canClose)
+                }
                 Button(ui("Open DICOM…"), systemImage: "square.and.arrow.down", action: dicom.chooseSource)
-                    .buttonStyle(MatteButtonStyle()).disabled(dicom.loading)
+                    .buttonStyle(MatteButtonStyle()).disabled(dicom.loading || job.cad.busy)
                 if dicom.source != nil || dicom.loading {
                     Button(ui("Close DICOM Series"), systemImage: "xmark.circle", action: dicom.close)
                         .labelStyle(.iconOnly).buttonStyle(MatteButtonStyle(compact: true))
-                        .help(ui("Close DICOM Series"))
+                        .help(ui("Close DICOM Series")).disabled(job.cad.busy)
                 }
             } else {
                 Menu {
@@ -504,11 +555,14 @@ private struct ModelWorkspace: View {
     private func importModels() {
         let panel = NSOpenPanel()
         panel.title = ui("Import STL or STEP")
-        panel.allowedContentTypes = modelTypes
+        let filter = ModelImportFilter()
+        panel.delegate = filter
         panel.allowsMultipleSelection = true
-        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        tabs.open(panel.urls)
-        if mode == nil || mode == .dicom { mode = availableModules.first(where: { $0 != .dicom }) ?? .convert }
+        let accepted = withExtendedLifetime(filter) { panel.runModal() == .OK }
+        let urls = panel.urls.filter { modelExtensions.contains($0.pathExtension.lowercased()) }
+        guard accepted, !urls.isEmpty else { return }
+        tabs.open(urls)
+        if mode == nil { mode = availableModules.first(where: { $0 != .dicom }) ?? .convert }
     }
 
     private func openProject() {
@@ -543,6 +597,14 @@ private final class OpenModels: ObservableObject {
         }
         let document = Conversion()
         document.openSource(urls)
+        documents.append(document)
+        selected = ObjectIdentifier(document)
+    }
+
+    func openSegmentation(_ output: DICOMSegmentation.Output, series: String, plan: CTPlan?) {
+        let document = Conversion()
+        document.ctPlan = plan
+        document.openSource(output.models, generatedDirectory: output.directory, segmentationSeries: series)
         documents.append(document)
         selected = ObjectIdentifier(document)
     }
@@ -687,13 +749,14 @@ private struct SurfaceWindow: View {
     var body: some View {
         Group {
             if mode == .dicom {
-                DICOMView(workspace: dicom)
+                DICOMView(workspace: dicom, job: job, cad: cad, importModels: importModels,
+                          openCAD: { chooseMode(.cad) })
             } else if job.isInCAD && mode == .cad {
-                CADView(job: job, cad: job.cad)
+                CADView(job: job, cad: job.cad, dicom: dicom)
             } else if job.isDrafting && mode == .drawing {
                 DraftingView(job: job)
             } else if job.isPresenting && mode == .measure {
-                MeasureView(job: job)
+                MeasureView(job: job, dicom: dicom)
             } else if mode == .convert && job.source != nil {
                 workspace
             } else {
@@ -1036,6 +1099,9 @@ private struct SurfaceWindow: View {
                         deviation: isResult ? job.visibleDeviation : [:],
                         select: { job.select($0, in: side, extending: $1, toggling: $2) }, rename: job.rename,
                         bodyColors: job.bodyColors,
+                        cadOverlay: (isResult ? job.resultPreview : job.sourcePreview).flatMap {
+                            dicom.ctOverlay(for: job, side: side, in: $0.frame)
+                        },
                         paperFrame: isResult ? job.resultPreview?.frame : job.sourcePreview?.frame)
             if model == nil {
                 VStack(spacing: 9) {
@@ -1331,6 +1397,19 @@ final class Conversion: ObservableObject, Identifiable {
     @Published private var presentation: PresentationSession?
     @Published private(set) var isInCAD = false
     let cad = CADWorkspace()
+    let documentID = UUID()
+    private(set) var dicomSTLHeaderAlignment: DICOMAlignment?
+    private var dicomSTLPreview: PreviewMesh.Display?
+
+    var dicomFormatsShareCoordinates: Bool {
+        hasOriginalSTL && !parts.contains { $0.result?.externalSTEP == true }
+    }
+
+    func dicomPreview(_ side: Side) -> PreviewMesh.Display? {
+        let preview = side == .stl ? (dicomFormatsShareCoordinates ? sourcePreview : dicomSTLPreview) : resultPreview
+        guard let display = preview, !isPresenting, display.faceCount > 0 else { return nil }
+        return display
+    }
     @Published var measurements = Measurements() {
         didSet { if oldValue != measurements, !loading { projectDirty = true } }
     }
@@ -1363,6 +1442,7 @@ final class Conversion: ObservableObject, Identifiable {
     var source: URL? { sourceFiles.first }
     var documentName: String {
         if let projectURL { return projectURL.deletingPathExtension().lastPathComponent }
+        if segmentationSeriesID != nil { return ui("Vertebrae · %ld models", sourceFiles.count) }
         return sourceFiles.count > 1 ? ui("Assembly · %ld files", sourceFiles.count) : (source?.lastPathComponent ?? "")
     }
     var isPresenting: Bool { presentation != nil }
@@ -1430,21 +1510,35 @@ final class Conversion: ObservableObject, Identifiable {
         .appendingPathComponent(UUID().uuidString, isDirectory: true)
     private var process: Process?
     private var isCheckingSurfaceCandidate = false
+    private var generatedDirectory: URL?
+    @Published var ctPlan: CTPlan? {
+        didSet { if ctPlan != oldValue && !loading { projectDirty = true } }
+    }
+    private(set) var segmentationSeriesID: String?
 
-    deinit { try? FileManager.default.removeItem(at: work) }
+    deinit {
+        try? FileManager.default.removeItem(at: work)
+        if let generatedDirectory { try? FileManager.default.removeItem(at: generatedDirectory) }
+    }
 
-    func openSource(_ urls: [URL]) {
+    func openSource(_ urls: [URL], generatedDirectory: URL? = nil, segmentationSeries: String? = nil) {
+        self.generatedDirectory = generatedDirectory
+        segmentationSeriesID = segmentationSeries
         sourceFiles = urls
         loading = true
         sourcePreviewNote = ui("Loading model…")
         let work = self.work
         Task {
             let imported = await Task.detached(priority: .userInitiated) {
-                Result { try Self.importParts(urls, work: work) }
+                Result {
+                    let (parts, frame) = try Self.importParts(urls, work: work, splitSTL: generatedDirectory == nil)
+                    return (parts, frame, DICOMAlignment.fromSTLHeaders(urls))
+                }
             }.value
             switch imported {
-            case .success(let (parts, frame)):
+            case .success(let (parts, frame, detectedAlignment)):
                 self.parts = parts
+                dicomSTLHeaderAlignment = detectedAlignment
                 previewFrame = frame
                 showSources()
                 showResults()
@@ -1454,20 +1548,22 @@ final class Conversion: ObservableObject, Identifiable {
                 if urls.count == 1, let url = urls.first, url.pathExtension.lowercased() == "stl" {
                     parts = [Part(name: url.deletingPathExtension().lastPathComponent, source: url)]
                 }
-                sourcePreviewNote = error.localizedDescription
+                sourcePreviewNote = generatedDirectory == nil ? error.localizedDescription
+                    : ui("Could not display the segmented models.") + " " + error.localizedDescription
                 log += "\n\(error.localizedDescription)\n"
             }
             loading = false
         }
     }
 
-    private nonisolated static func importParts(_ urls: [URL], work: URL) throws -> ([Part], PreviewMesh.Frame) {
+    private nonisolated static func importParts(_ urls: [URL], work: URL, splitSTL: Bool) throws -> ([Part], PreviewMesh.Frame) {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         var inputs: [(name: String, mesh: PreviewMesh, originalSTL: URL?, step: CADBody.Files?)] = []
         for (fileIndex, url) in urls.enumerated() {
             let base = url.deletingPathExtension().lastPathComponent
             if url.pathExtension.lowercased() == "stl" {
-                let meshes = try PreviewMesh.load(url).stlComponents()
+                let mesh = try PreviewMesh.load(url)
+                let meshes = splitSTL ? mesh.stlComponents() : [mesh]
                 let byteCount = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
                 let binary = (try? PreviewMesh.stlTriangleCount(url)).map { byteCount == 84 + 50 * $0 } == true
                 for (index, mesh) in meshes.enumerated() {
@@ -1519,6 +1615,9 @@ final class Conversion: ObservableObject, Identifiable {
             }.value
             switch opened {
             case .success(let (manifest, restored, cadBodies, cuts)):
+                ctPlan = manifest.ctPlan
+                segmentationSeriesID = manifest.ctPlan?.series
+                dicomSTLHeaderAlignment = manifest.ctPlan == nil ? nil : .lps
                 parts = restored
                 cad.restore(cadBodies, construction: manifest.cadConstruction, cuts: cuts)
                 measurements = manifest.measurements ?? Measurements()
@@ -1615,7 +1714,7 @@ final class Conversion: ObservableObject, Identifiable {
         recordedDrawing.side = draftingSide ?? drafting.side
         let cadAssets: [CADBody]? = cad.initialized ? cad.bodies : nil
         let cutAssets = cad.cuts
-        let manifest = ProjectManifest(version: 1, bodies: bodies, mode: mode.rawValue, showEdges: showEdges,
+        let manifest = ProjectManifest(ctPlan: ctPlan, version: 1, bodies: bodies, mode: mode.rawValue, showEdges: showEdges,
                                        selection: selectedParts.sorted(), frame: previewFrame,
                                        camera: camera.state, activeSide: activeSide.rawValue,
                                        measurements: measurements.isEmpty && measurements.anatomicalFrame == nil ? nil : measurements,
@@ -1635,7 +1734,7 @@ final class Conversion: ObservableObject, Identifiable {
             switch saved {
             case .success:
                 projectURL = destination.standardizedFileURL
-                projectDirty = measurements != (manifest.measurements ?? Measurements())
+                projectDirty = ctPlan != manifest.ctPlan || measurements != (manifest.measurements ?? Measurements())
                     || drafting.sheets != (manifest.drafting?.sheets ?? [:])
                     || parts.map(\.color) != manifest.bodies.map(\.color)
                     || (cad.initialized ? cad.bodies : nil) != cadAssets
@@ -1731,9 +1830,23 @@ final class Conversion: ObservableObject, Identifiable {
 
     func beginCAD() {
         guard canEditBodies, !isPresenting, source != nil || cad.initialized else { return }
+        configureCAD()
+        isInCAD = true
+    }
+
+    private func configureCAD() {
         cad.configure(directory: work.appendingPathComponent("cad", isDirectory: true))
         cad.didEdit = { [weak self] in self?.projectDirty = true }
-        isInCAD = true
+    }
+
+    func addDICOMCylinder(_ endpoints: [SIMD3<Double>], diameter: Double, name: String, importSTEP: Bool,
+                         onComplete: @escaping (Bool) -> Void) {
+        guard canClose, endpoints.count == 2, simd_distance(endpoints[0], endpoints[1]) > 1e-6,
+              diameter.isFinite, diameter > 1e-6 else { onComplete(false); return }
+        configureCAD()
+        let inputs = !cad.initialized && importSTEP ? cadResults(preferSelection: false) : []
+        let values = endpoints.flatMap { [$0.x, $0.y, $0.z] } + [diameter]
+        cad.apply(.init(action: .trajectoryCylinder, inputs: inputs, values: values, name: name), onComplete: onComplete)
     }
 
     func endCAD() {
@@ -2372,6 +2485,15 @@ final class Conversion: ObservableObject, Identifiable {
         guard !isPresenting else { return }
         let displays = parts.indices.compactMap { id in
             parts[id].sourceDeleted || isHidden(id, in: .stl) ? nil : parts[id].preview
+        }
+        dicomSTLPreview = nil
+        if hasOriginalSTL, !dicomFormatsShareCoordinates, let frame = previewFrame {
+            let originals = parts.indices.compactMap { id -> PreviewMesh.Display? in
+                guard parts[id].result?.externalSTEP != true, !parts[id].sourceDeleted, !isHidden(id, in: .stl),
+                      let display = parts[id].preview else { return nil }
+                return PreviewMesh.Display(node: display.node.clone(), frame: frame, faceCount: display.faceCount)
+            }
+            if !originals.isEmpty { dicomSTLPreview = .group(originals, in: frame) }
         }
         sourcePreview = displays.isEmpty ? nil : previewFrame.map { .group(displays, in: $0) }
     }

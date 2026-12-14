@@ -63,7 +63,7 @@ enum CADAxis: String, CaseIterable, Identifiable {
 }
 
 enum CADAction: String, Encodable {
-    case add = "import", readSTEP, exportModels, split, knife, cutGuide, cutSection, surfaceArch, surfacePatch, rotate, move, subtract, fuse, sleeve, chamfer, box, cylinder, extrude, combineSketches, sectionSolid, paintSolid, buildFeatures, export
+    case add = "import", readSTEP, exportModels, split, knife, cutGuide, cutSection, surfaceArch, surfacePatch, rotate, move, subtract, fuse, sleeve, chamfer, box, cylinder, trajectoryCylinder, extrude, combineSketches, sectionSolid, paintSolid, buildFeatures, export
 
     var previewsSolid: Bool { self == .cutGuide || self == .surfaceArch || self == .surfacePatch }
 }

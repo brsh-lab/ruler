@@ -19,6 +19,18 @@ BRSH Ruler — экспериментальная программа для ра
 клинического применения и принятия решений о помощи пациентам.
 Результаты программы не прошли клиническую валидацию.
 
+## 0.9.0 · [Что нового](CHANGELOG.md)
+
+Сегментация позвоночника, перенос измерений КТ на STL и STEP, сохранение привязки серии, тёмная тема.
+
+### Установка через ИИ-агента на Mac с Apple Silicon
+
+Скопируйте запрос агенту с доступом к терминалу вашего Mac.
+
+> Установи BRSH Ruler из https://github.com/brsh-lab/ruler на мой Mac. Прочитай AGENTS.md и INSTALL.md. Используй постоянную папку, запусти ./install.sh, проверь сборку и открой приложение. Отдельно сообщи, готовы ли Blender и сегментация через 3D Slicer. Для проверок используй только синтетические данные.
+
+Для самостоятельной установки из корня репозитория выполните `./install.sh`. [Зависимости и проверка](INSTALL.md).
+
 ## Quick start / Быстрый старт
 
 - [Installation on macOS](INSTALL.md) includes a ready-to-copy request for an AI agent.
@@ -27,7 +39,7 @@ BRSH Ruler — экспериментальная программа для ра
 
 ## Engineering notes
 
-BRSH Ruler 0.8.4 includes a native macOS interface for STL-to-STEP
+BRSH Ruler 0.9.0 includes a native macOS interface for STL-to-STEP
 conversion, measurement, drawing, CAD, and DICOM viewing. The conversion
 engine uses C++17 and can run Blender QuadriFlow for quad reconstruction.
 The engineering notes below document earlier experiments and their

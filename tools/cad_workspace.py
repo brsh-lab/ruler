@@ -735,7 +735,7 @@ def run(request, directory):
         require(shapes, "empty")
         write_step(shapes[0] if len(shapes) == 1 else assembly(shapes), directory / "export.step")
         return {"bodies": [], "failures": []}
-    if mode in ("import", "readSTEP"):
+    if mode in ("import", "readSTEP", "trajectoryCylinder"):
         result = []
         failures = []
         for index, item in enumerate(inputs):
@@ -754,6 +754,15 @@ def run(request, directory):
                     result.append((solid, label, index))
             except CADError as error:
                 failures.append({"name": name, "error": str(error)})
+        if mode == "trajectoryCylinder":
+            require(len(values) == 7, "dimensions")
+            start, end, diameter = values[:3], values[3:6], values[6]
+            length = math.dist(start, end)
+            require(length > 1e-6 and diameter > 1e-6, "dimensions")
+            axis = gp_Dir(*(b - a for a, b in zip(start, end)))
+            position = gp_Ax2(gp_Pnt(*start), axis)
+            cylinder = BRepPrimAPI_MakeCylinder(position, diameter / 2, length).Shape()
+            result.append((cylinder, request["name"], None))
     else:
         shapes = [read_step(item["path"]) for item in inputs]
         for shape in shapes:
@@ -852,7 +861,7 @@ def run(request, directory):
             item["source"] = source
             bodies.append(item)
         except CADError as error:
-            if mode != "import":
+            if mode != "import" and (mode != "trajectoryCylinder" or source is None):
                 raise
             failures.append({"name": name, "error": str(error)})
     return {"bodies": bodies, "failures": failures}

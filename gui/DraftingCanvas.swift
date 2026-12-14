@@ -5,7 +5,7 @@ import simd
 
 enum DraftingPaper {
     static let background = Palette.canvas
-    static let ink = NSColor(srgbRed: 0.18, green: 0.145, blue: 0.115, alpha: 1)
+    static let ink = Palette.textColor
     static let minorGrid = ink.withAlphaComponent(0.08)
     static let majorGrid = ink.withAlphaComponent(0.16)
 

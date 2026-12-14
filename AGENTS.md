@@ -2,6 +2,12 @@
 
 Follow [INSTALL.md](INSTALL.md) for user-facing installation and the dependency setup below for an end-to-end source build. This repository targets Apple Silicon macOS. Run the steps in the user's own environment and report any prompts, missing permissions, or unsupported dependencies that prevent completion.
 
+## Preferred installation
+
+Use a persistent, native Apple Silicon checkout outside iCloud. Inspect `./install.sh --check` first. Missing Python packages are expected before setup. Once the compiler and native Python 3.14 are available, run `./install.sh` from the repository root. Use `./install.sh --no-open` for headless verification. Keep the checkout and both environments in place. Report the printed app path and any missing optional components separately. Never reset local changes or replace an unrelated checkout.
+
+Run `bash tests/run-ct-plan.sh` for coordinate and project checks. For optional segmentation, follow INSTALL.md. A module probe alone does not demonstrate successful prediction. Use only synthetic fixtures. The manual setup below is a fallback if the installer fails. When checking an installer build, substitute `build/installed` for `build/release`.
+
 ## Prepare the Mac
 
 1. Check `uname -m`, `sw_vers`, `xcode-select -p`, `xcrun swiftc --version` and `/usr/bin/python3 --version`. For an absent compiler, start the official `xcode-select --install` flow and wait for it to finish. Use the installed SDK to compile the SwiftUI app and C++17 core.

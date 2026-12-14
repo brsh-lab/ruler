@@ -6,7 +6,24 @@ This guide covers Apple Silicon Macs. BRSH Ruler uses Blender's built-in QuadriF
 
 Copy this request into an agent that can run commands on your Mac:
 
-> Установи BRSH Ruler из https://github.com/brsh-lab/ruler на мой Mac. Прочитай AGENTS.md и INSTALL.md из репозитория. Проверь архитектуру и инструменты сборки, настрой Blender и Python-окружения для SimpleITK и Open Cascade, собери и открой приложение. Проверь mtbo на синтетической модели и сообщи путь к приложению и результаты проверок. Если macOS требует моего участия, остановись на системном запросе и скажи, что подтвердить.
+> Установи BRSH Ruler из https://github.com/brsh-lab/ruler на мой Mac. Прочитай AGENTS.md и INSTALL.md. Используй постоянную папку, запусти ./install.sh, проверь сборку и открой приложение. Отдельно сообщи, готовы ли Blender и сегментация через 3D Slicer. Для проверок используй только синтетические данные.
+
+### One-command source installation
+
+Use a persistent folder outside cloud-synced directories. The application references the CAD environment inside this checkout. Keep it in place.
+
+```sh
+git clone https://github.com/brsh-lab/ruler.git "$HOME/BRSH-Ruler"
+cd "$HOME/BRSH-Ruler" && ./install.sh
+```
+
+For an existing checkout, review local changes and use `git pull --ff-only` on main before rerunning the installer. Never discard local edits. Quit Ruler before updating. The installer builds `build/installed/BRSH Ruler.app`, verifies the signature, tests the packaged DICOM runtime and opens the app. If file-provider metadata interferes with verification, the installer makes a clean copy in a new folder under `~/Applications` and verifies the original signature there. Use the final printed path. Use `--no-open` for unattended builds. Use `--check` for diagnostics only. An exit status of 1 means a required tool or Python package needs setup. A fresh checkout normally needs both packages.
+
+Prerequisites are an Apple Silicon Mac, Apple Command Line Tools or Xcode, and a native [Python 3.14](https://www.python.org/downloads/macos/) with a shared library. Set `RULER_PYTHON` to its absolute executable path if needed. The installer downloads pinned Python packages from the configured pip index into project environments. No sudo is needed.
+
+### Optional segmentation
+
+Install [3D Slicer](https://www.slicer.org/) as `/Applications/Slicer.app`, install TotalSegmentator through its extension manager, restart Slicer and complete its dependency setup. Run `./install.sh --check` again. The probe checks module availability only. The first segmentation may download model weights. A successful build alone does not verify inference. Blender is needed separately for QuadriFlow.
 
 [AGENTS.md](AGENTS.md) documents exact runtime setup and a reproducible end-to-end test. It uses a synthetic sphere, so the agent does not need any personal data or models.
 
