@@ -9,7 +9,7 @@ struct MeasureView: View {
     @ObservedObject var job: Conversion
     @ObservedObject var dicom: DICOMWorkspace
     @AppStorage(InterfaceLanguage.preference) private var interfaceLanguage = InterfaceLanguage.english
-    @StateObject private var camera = PreviewCamera()
+    private var camera: PreviewCamera { job.modelingCamera }
     @MeasureState private var tool = Tool.select
     @MeasureState private var points: [MeasurePoint] = []
     @MeasureState private var planeSelection: [UUID] = []
@@ -109,6 +109,7 @@ struct MeasureView: View {
     }
 
     private enum Edit {
+        case deletedBodies
         case geometry(Measurements, first: UUID?, second: UUID?, selection: Adjustment?, planes: [UUID], constructions: [UUID])
     }
 
@@ -166,9 +167,20 @@ struct MeasureView: View {
             let aspect = max(geometry.size.width - inspectorWidth, 1) / max(geometry.size.height, 1)
             HStack(spacing: 0) {
                 measureViewport(aspect: aspect)
+                    .overlay {
+                        if !job.hasOriginalSTL {
+                            Text(ui(job.hasResult ? "No STL here. Open CAD to view STEP." : "No STL bodies"))
+                                .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                                .allowsHitTesting(false)
+                        }
+                    }
                 sidebar.frame(width: inspectorWidth)
             }
-            .background(BodyShortcuts(undo: undo, isolate: job.toggleIsolation,
+            .background(BodyShortcuts(delete: {
+                guard tool == .select, constructionSelection.isEmpty, planeSelection.isEmpty,
+                      adjustment == nil, !showCommands else { return false }
+                return removeBodies(job.visibleSelection)
+            }, undo: undo, isolate: job.toggleIsolation,
                                       randomizeColor: job.randomizeBodyColors, keyDown: { event in
                 handleKey(event, aspect: aspect)
             }, keyDownWhileEditing: { event in
@@ -176,11 +188,17 @@ struct MeasureView: View {
             }))
         }
         .onAppear {
-            camera.restore(job.camera.state)
+            if let id = job.selectedTrajectoryID, job.visibleTrajectories.contains(where: { $0.id == id }) {
+                constructionSelection = [id]
+            }
             if job.measurements.planes.count == 2 {
                 firstPlane = job.measurements.planes[0].id
                 secondPlane = job.measurements.planes[1].id
             }
+        }
+        .onChange(of: constructionSelection) { _, ids in
+            job.selectedTrajectoryID = ids.count == 1
+                ? job.visibleTrajectories.first(where: { $0.id == ids.first })?.id : nil
         }
         .alert(ui("Delete plane and linked measurements?"), isPresented: Binding(
             get: { deletingPlane != nil }, set: { if !$0 { deletingPlane = nil } }
@@ -440,7 +458,16 @@ struct MeasureView: View {
         WorkspaceInspectorRail {
             WorkspaceInspectorCard(initialHeight: min(140, CGFloat(job.measureRows.count) * 29 + 42),
                                    resizable: true) {
-                Text(ui("Bodies")).font(.headline)
+                HStack {
+                    Text("STL · " + ui("Bodies")).font(.headline)
+                    Button(ui("Ungroup")) {
+                        if let id = job.visibleSelection.first { job.ungroup(id) }
+                    }.font(.caption).buttonStyle(.borderless)
+                        .disabled(!job.canClose || job.visibleSelection.count != 1)
+                    Spacer()
+                    Button(ui("Undo"), systemImage: "arrow.uturn.backward") { _ = undo() }
+                        .labelStyle(.iconOnly).buttonStyle(.plain).disabled(history.isEmpty)
+                }
                 ForEach(job.measureRows) { row in
                     HStack {
                         Button(interfaceLanguage.generatedName(row.name)) {
@@ -454,10 +481,16 @@ struct MeasureView: View {
                             .buttonStyle(.plain)
                             .foregroundStyle(job.visibleSelection.contains(row.id) ? Color.accentColor : .primary)
                         Spacer()
+                        Text(job.inCAD(row.id) ? "✓ CAD" : job.stepReady(row.id) ? "✓ STEP" : "STL")
+                            .font(.caption2).foregroundStyle(job.stepReady(row.id) ? Color.green : .secondary)
                         BodyColorControl(name: row.name, color: row.color) { job.setBodyColor($0, for: row.id) }
                             .disabled(!job.canEditBodies)
+                        Button(ui("Delete %@", row.name), systemImage: "trash") { removeBodies([row.id]) }
+                            .labelStyle(.iconOnly).buttonStyle(.plain).disabled(!job.canClose)
+                            .help(ui("Delete %@", row.name))
                     }
                     .contextMenu {
+                        Button(ui("Ungroup")) { job.ungroup(row.id) }.disabled(!job.canClose)
                         Button(ui("Section Through Body")) { sectionOnBody(row.id) }
                             .disabled(row.hidden || model?.childNode(withName: String(row.id), recursively: false) == nil)
                     }
@@ -1789,11 +1822,20 @@ struct MeasureView: View {
         issue = nil
     }
 
+    @discardableResult
+    private func removeBodies(_ ids: Set<Int>) -> Bool {
+        guard job.deleteMeasureBodies(ids) else { return false }
+        start(.select)
+        remember(.deletedBodies)
+        return true
+    }
+
     private func undo() -> Bool {
         if cancelTool() { return true }
         guard let edit = history.popLast() else { return true }
         start(.select)
         switch edit {
+        case .deletedBodies: return job.undoDeletion()
         case .geometry(let measurements, let first, let second, let selection, let planes, let previousConstructions):
             job.measurements = measurements
             firstPlane = first
@@ -2209,7 +2251,8 @@ private struct PlaneGizmoDrag {
 }
 
 struct MeasureOverlay: Equatable {
-    let measurements: Measurements
+    var pickScrewCylinder = false
+    var measurements: Measurements
     let draft: [MeasurePoint]
     let frame: PreviewMesh.Frame
     let selected: Set<UUID>
@@ -2474,6 +2517,10 @@ enum MeasureDrawing {
                 let midpoint = (a + b) * 0.5
                 let envelope = SCNCylinder(radius: trajectory.diameter * scale / 2, height: trajectory.length * scale)
                 let preview = node(envelope, color: ink.withAlphaComponent(0.25), in: root)
+                if overlay.pickScrewCylinder {
+                    preview.name = item.id.uuidString
+                    preview.categoryBitMask = constructionCategory
+                }
                 preview.simdPosition = midpoint
                 preview.simdOrientation = simd_quatf(from: SIMD3<Float>(0, 1, 0), to: SIMD3<Float>(trajectory.direction))
                 segment(trajectory.entry.position, trajectory.tip.position, value: trajectory.length, ink: ink)

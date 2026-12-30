@@ -138,24 +138,66 @@ struct CADSurfaceDraft {
         return points.reduce(.zero) { $0 + ($1.position - basis.origin) } / Double(points.count) + basis.origin
     }
 
-    func patchRequest(thickness: Double, smooth: Bool, trim: CADCutPlane?) -> CADRequest? {
-        guard thickness.isFinite, thickness > 1e-6 else { return nil }
+    func patchOutline(smooth: Bool, spacing: Double) -> CADSketch {
         var outline = basis.sketch()
-        outline.points = reduced(to: 96).map { basis.coordinates($0.position) }
-        outline.smooth = smooth
-        let tolerance = 1e-4
-        if outline.points.count > 3, let first = outline.points.first, let last = outline.points.last,
-           simd_distance(first, last) <= tolerance {
-            outline.points.removeLast()
+        outline.smooth = false
+        let sourcePoints = smooth ? points : reduced(to: 96)
+        for sample in sourcePoints {
+            let p = basis.coordinates(sample.position)
+            if let last = outline.points.last, simd_distance(last, p) < 1e-5 { continue }
+            outline.points.append(p)
         }
-        guard outline.isSimple() else { return nil }
+        if outline.points.count > 3, let first = outline.points.first, let last = outline.points.last,
+           simd_distance(first, last) <= 1e-4 { outline.points.removeLast() }
+        guard smooth, outline.points.count >= 3, spacing.isFinite, spacing > 0 else { return outline }
+        // Sample by arc length so a slow drag has no more weight than a fast one.
+        let ring = outline.points + [outline.points[0]]
+        var distances = [0.0]
+        for i in 1..<ring.count {
+            distances.append(distances[i-1] + simd_distance(ring[i-1], ring[i]))
+        }
+        let length = distances[ring.count-1]
+        guard length.isFinite, length > 1e-5 else { return outline }
+        let count = Int(min(96, max(8, (length / spacing).rounded())))
+        let step = length / Double(count)
+        var index = 0
+        func sample(_ position: Double) -> SIMD2<Double> {
+            while index + 2 < ring.count && distances[index+1] < position { index += 1 }
+            let t = (position - distances[index]) / (distances[index+1] - distances[index])
+            return ring[index] + (ring[index+1] - ring[index]) * t
+        }
+        var controls: [SIMD2<Double>] = []
+        for i in 0..<count {
+            let at = Double(i) * step
+            let a = sample(at)
+            let b = sample(at + step * 0.25)
+            let c = sample(at + step * 0.5)
+            let d = sample(at + step * 0.75)
+            controls.append((a + b + c + d) / 4)
+        }
+        outline.points = controls
+        outline.smooth = true
+        outline.periodicSpline = true
+        return outline
+    }
+
+    func patchRequest(thickness: Double, smooth: Bool, spacing: Double = 2, trim: CADCutPlane?) -> CADRequest? {
+        guard thickness.isFinite, thickness > 1e-6 else { return nil }
+        let outline = patchOutline(smooth: smooth, spacing: spacing)
+        let raw = patchOutline(smooth: false, spacing: spacing)
+        let chosen = outline.isSimple() ? outline : raw
+        guard chosen.isSimple() else { return nil }
         let direction = basis.normal
         let depth = simd_dot(basis.origin, direction)
         guard let low = points.map({ simd_dot($0.position, direction) }).min() else { return nil }
-        let segments = outline.segments(closed: true).map { $0.map { cadXYZ(outline.world($0)) } }
+        let segments = chosen.segments(closed: true).map { $0.map { cadXYZ(chosen.world($0)) } }
+        let fallback = smooth && chosen != raw && raw.isSimple()
+            ? raw.segments(closed: true).map { $0.map { cadXYZ(raw.world($0)) } } : nil
         return CADRequest(action: .surfacePatch, inputs: [.init(source.name, source.files.step)],
                           values: cadXYZ(direction) + [thickness, depth, low],
-                          name: ui("Surface Patch"), segments: segments, modelTrim: trim?.modelValues)
+                          name: ui("Surface Patch"), segments: segments,
+                          surfacePoints: reduced(to: 96).map { [cadXYZ($0.position), cadXYZ($0.normal)] },
+                          modelTrim: trim?.modelValues, rawSegments: fallback)
     }
 
     func archRequest(width: Double, thickness: Double, trim: CADCutPlane?) -> CADRequest? {
@@ -166,7 +208,7 @@ struct CADSurfaceDraft {
                           modelTrim: trim?.modelValues)
     }
 
-    func paintRequest(strokes: [CADPaintStroke], thickness: Double, trim: CADCutPlane?) -> CADRequest? {
+    func paintRequest(strokes: [CADPaintStroke], thickness: Double, trim: CADCutPlane?, conform: Bool = true) -> CADRequest? {
         guard thickness.isFinite, thickness > 1e-6, strokes.contains(where: { !$0.erase }) else { return nil }
         let direction = basis.normal
         let depth = simd_dot(basis.origin, direction)
@@ -175,8 +217,8 @@ struct CADSurfaceDraft {
         let brush = strokes.map { stroke in
             CADRequest.BrushStroke(radius: stroke.radius, erase: stroke.erase, points: stroke.points.map {
                 let p = $0.position
-                return cadXYZ(p - direction * (simd_dot(p, direction) - depth))
-            })
+                return cadXYZ(conform ? p : p - direction * (simd_dot(p, direction) - depth))
+            }, normals: conform ? stroke.points.map { cadXYZ($0.normal) } : nil)
         }
         return CADRequest(action: .paintSolid, inputs: [.init(source.name, source.files.step)],
                           values: cadXYZ(direction) + [thickness, depth, low],
@@ -202,7 +244,7 @@ struct CADSurfaceDraft {
     }
 }
 
-struct CADPaintStroke {
+struct CADPaintStroke: Equatable {
     let radius: Double
     let erase: Bool
     var points: [CADSurfacePoint]

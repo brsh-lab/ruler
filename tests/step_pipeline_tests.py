@@ -89,6 +89,34 @@ class StepPipelineTests(unittest.TestCase):
         self.assertLess(max(struct.unpack(f'<{len(refined_vertices)}f', distances.read_bytes())), 1e-6)
         self.assertEqual(source.read_bytes(), original)
 
+    def test_segmentation_layout_is_optional_and_never_used_as_fit_reference(self):
+        import hashlib
+        source = self.out / 'reference.stl'
+        source.write_bytes(bytes(80) + struct.pack('<I', 12))
+        seed = self.out / (hashlib.sha256(source.read_bytes()).hexdigest() + '.stl')
+        seed.write_bytes(b'failed layout')
+        cage = ROOT / 'examples/cube.obj'
+        seen = []
+
+        def run(*command):
+            i = command.index('--')
+            seen.append(command[i+1])
+            command[i+2].write_text(cage.read_text())
+
+        def fit(reference, candidate, manifest, *args):
+            self.assertEqual(reference, source)
+            if candidate.name == 'segmentation-seed':
+                raise ConversionError('quad_topology', 'reject seed')
+            (candidate / 'surface.step').write_text('accepted original')
+
+        with patch('convert.run', side_effect=run), patch('convert.fit_nurbs', side_effect=fit), \
+             patch('convert.stl_topology', return_value=topology(*obj(cage))), patch('convert.verify_cad') as cad:
+            manifest = {}
+            fitted(source, self.out, .25, manifest, seed_directory=self.out)
+            self.assertEqual(seen, [seed, source])
+            self.assertFalse(manifest['segmentation_seed_used'])
+            cad.assert_called_once()
+
     def test_failed_coarse_fits_require_full_gates_after_quad_refinement(self):
         source = self.out / 'source.stl'
         source.write_bytes(bytes(80) + struct.pack('<I', 12))

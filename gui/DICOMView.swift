@@ -19,13 +19,13 @@ final class DICOMWorkspace: ObservableObject {
     private var segmentationSession: CADWorker.Session?
     @Published private(set) var segmentationStatus: String?
 
-    var canSegmentSpine: Bool {
+    var canSegment: Bool {
         !loading && segmentationStatus == nil && volume?.modality == "CT"
             && volume?.calibrated == true && volume?.patientGeometry == true
     }
 
-    func segmentSpine(deliver: @escaping (DICOMSegmentation.Output, String) -> Void) {
-        guard canSegmentSpine, let source, let seriesID = selected?.id else { return }
+    func segment(targets: Set<String>, prepareSTEP: Bool, deliver: @escaping (DICOMSegmentation.Output, String) -> Void) {
+        guard canSegment, let source, let seriesID = selected?.id else { return }
         let session = CADWorker.Session()
         segmentationSession = session
         segmentationStatus = ui("Preparing high-resolution models…")
@@ -35,7 +35,7 @@ final class DICOMWorkspace: ObservableObject {
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 do {
-                    let output = try await DICOMSegmentation.run(source: source, seriesID: seriesID, session: session, progress: progress)
+                    let output = try await DICOMSegmentation.run(source: source, seriesID: seriesID, session: session, targets: targets, prepareSTEP: prepareSTEP, progress: progress)
                     return Result<DICOMSegmentation.Output, Error>.success(output)
                 } catch {
                     return .failure(error)
@@ -752,5 +752,41 @@ struct DICOMView: View {
         default: return false
         }
         return true
+    }
+}
+
+struct SurfaceReportView: View {
+    let reports: [String: DICOMSegmentation.SurfaceReport]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(ui("Surface report")).font(.headline)
+            Text(ui("Original → layout triangles. STEP is fitted to the original surface."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(reports.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { name in
+                        if let row = reports[name] {
+                            HStack {
+                                Text(name).bold()
+                                Spacer()
+                                if row.mask_errors < row.original_errors {
+                                    Text(ui("Detail preserved")).foregroundStyle(.secondary)
+                                        .help(ui("Voxel differences from mask · %ld → %ld", row.original_errors, row.mask_errors))
+                                }
+                                if row.clipped { Text(ui("Touches scan boundary")).foregroundStyle(.orange) }
+                                if let n = row.components, n > 1 {
+                                    Text(ui("%ld shells", n)).foregroundStyle(.orange)
+                                } else if row.review == true {
+                                    Text(ui("Check mesh")).foregroundStyle(.orange)
+                                }
+                                Text(row.seed_faces > 0 ? "\(row.faces) → \(row.seed_faces)" : ui("Original mesh"))
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                }
+            }.frame(height: min(320, CGFloat(reports.count) * 28 + 8))
+        }.padding(16).frame(width: 410)
     }
 }

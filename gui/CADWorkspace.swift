@@ -10,6 +10,8 @@ struct CADBody: Identifiable, Equatable {
         let bounds: [Double]
         var hidden = false
         var feature: CADFeature? = nil
+        var anatomyID: Int? = nil
+        var importRevision: UUID? = nil
 
         var isValid: Bool {
             id >= 0 && id < Int.max - 1 && bounds.count == 6 && bounds.allSatisfy(\.isFinite)
@@ -63,7 +65,7 @@ enum CADAxis: String, CaseIterable, Identifiable {
 }
 
 enum CADAction: String, Encodable {
-    case add = "import", readSTEP, exportModels, split, knife, cutGuide, cutSection, surfaceArch, surfacePatch, rotate, move, subtract, fuse, sleeve, chamfer, box, cylinder, trajectoryCylinder, extrude, combineSketches, sectionSolid, paintSolid, buildFeatures, export
+    case add = "import", readSTEP, exportModels, split, knife, cutGuide, cutSection, surfaceArch, surfacePatch, rotate, move, subtract, fuse, sleeve, guideSleeve, emboss, chamfer, box, cylinder, trajectoryCylinder, extrude, combineSketches, sectionSolid, paintSolid, buildFeatures, export
 
     var previewsSolid: Bool { self == .cutGuide || self == .surfaceArch || self == .surfacePatch }
 }
@@ -73,13 +75,16 @@ struct CADRequest: Encodable {
         let radius: Double
         let erase: Bool
         let points: [[Double]]
+        var normals: [[Double]]? = nil
     }
 
     struct Input: Encodable {
         let name: String
         let path: String
 
-        init(_ name: String, _ url: URL) {
+        let revision: UUID?
+        init(_ name: String, _ url: URL, revision: UUID? = nil) {
+            self.revision = revision
             self.name = name
             path = url.path
         }
@@ -95,7 +100,14 @@ struct CADRequest: Encodable {
     var surfacePoints: [[[Double]]]? = nil
     var modelTrim: [Double]? = nil
     var previewOnly: Bool = false
+    var rawSegments: [[[Double]]]? = nil
+    var plannedSleeve: [Double]? = nil
+    var roundUpper = true
+    var rimLimit = 0.8
     var brush: [BrushStroke]? = nil
+    var autoJunction = false
+    var autoRim = false
+    var anatomyPath: String? = nil
 }
 
 struct CADResponse: Decodable {
@@ -113,6 +125,11 @@ struct CADResponse: Decodable {
     var failures: [Failure]?
     var error: String?
     var detail: String?
+    var junctionRadius: Double? = nil
+    var contactArea: Double? = nil
+    var usedRawOutline: Bool? = nil
+    var rimRadii: [Double]? = nil
+    var guideDimensions: [Double]? = nil
     var sectionPaths: [[[Double]]]? = nil
 }
 
@@ -134,7 +151,7 @@ enum CADIssue: LocalizedError {
         case "cutGuide": ui("Could not build the guide from the current outlines.")
         case "arch_points": ui("Space the points out and pick them in order on one side of the solid.")
         case "arch_fit": ui("The fit did not leave one arch. Try narrower dimensions or different points.")
-        case "patch_fit", "surfacePatch": ui("Could not fit one solid to this outline. Try a smaller area or thickness.")
+        case "patch_fit", "surfacePatch": ui("Could not fit the entire selected outline. Your selection is saved.")
         case "surfaceArch": ui("Could not build an arch from these points.")
         case "knife_path": ui("Draw an open cut line with at least two distinct points.")
         case "knife_no_split": ui("The line did not split the selected bodies. Move it through a body or extend it beyond the outline.")
@@ -144,6 +161,16 @@ enum CADIssue: LocalizedError {
         case "subtract", "boolean": ui("Open Cascade could not complete the subtraction.")
         case "fuse": ui("Open Cascade could not unite the two bodies.")
         case "fuse_disconnected": ui("Unite requires overlapping bodies or bodies that share a face.")
+        case "outline_contact": ui("Could not fit the entire selected outline. Your selection is saved.")
+        case "mark_name": ui("Use a short body name such as L1 or T12.")
+        case "mark_space", "emboss": ui("No supported outer area for the label. Check the source and guide.")
+        case "guide_cylinder": ui("Select a solid STEP cylinder with flat ends.")
+        case "guide_height": ui("Increase total height to clear the entire guide surface.")
+        case "guide_crossing": ui("The axis must cross the guide exactly twice.")
+        case "guide_footprint": ui("The sleeve crosses the guide edge. Reduce its diameter or widen the guide.")
+        case "upper_fillet": ui("Cannot round the upper rim. Smooth the outline or increase thickness.")
+        case "guide_single_base": ui("Select one connected area for the guide.")
+        case "guide_fillet": ui("Cannot round this junction. Reduce the radius or use zero.")
         case "sleeve_axis": ui("The screw axis does not cross the selected guide body.")
         case "sleeve_join": ui("The sleeve must overlap and extend the guide body.")
         case "sleeve_trim": ui("The relief body removes or splits the sleeve.")
@@ -156,7 +183,10 @@ enum CADIssue: LocalizedError {
         case "extrude": ui("Open Cascade could not extrude this profile.")
         case "sketch_overlap": ui("The contours have no common volume. Adjust the contours or the depth.")
         case "section_face", "sectionSolid": ui("This cut has no area that can be extruded.")
-        case "paint_fit", "paintSolid": ui("Could not make a solid from this paint. Check the thickness and the painted area.")
+        case "paint_collision": ui("The sleeve intersects the anatomy. Check the axis and footprint.")
+        case "paint_contact": ui("Could not build a guide with reliable contact. Your selection is saved.")
+        case "paint_empty": ui("Nothing remains after erasing. Add a stroke or undo.")
+        case "paint_fit", "paintSolid": ui("Could not build a solid from the selected area. Your selection is saved.")
         case "mesh": ui("Could not create a preview of the STEP solid.")
         default: ui("The CAD operation failed.")
         }
@@ -281,6 +311,10 @@ final class CADWorkspace: ObservableObject {
     @Published private(set) var knifePreview: CADKnifePreview?
     @Published private(set) var cuts: [CADRecordedCut] = []
     @Published private(set) var modelPreview: [CADBody]?
+    @Published private(set) var junctionRadius: Double?
+    @Published private(set) var contactArea: Double?
+    @Published private(set) var rimRadii: [Double]?
+    @Published private(set) var guideDimensions: [Double]?
     private var modelPreviewSources: [CADBody] = []
 
     let camera = PreviewCamera(presentation: true)
@@ -325,9 +359,15 @@ final class CADWorkspace: ObservableObject {
         })
     }
 
+    var canUndo: Bool { !history.isEmpty }
+
     func remove(_ selection: Set<Int>) -> Bool {
         guard !busy, bodies.contains(where: { selection.contains($0.id) }) else { return false }
-        commit(bodies.filter { !selection.contains($0.id) })
+        discardKnifePreview()
+        discardModelPreview()
+        let kept = bodies.filter { !selection.contains($0.id) }
+        status = ui("Removed %ld · ⌘Z to undo", bodies.count - kept.count)
+        commit(kept)
         return true
     }
 
@@ -371,7 +411,25 @@ final class CADWorkspace: ObservableObject {
         Task {
             let result = await Task.detached(priority: .utility) {
                 Result {
-                    let response = try CADWorker.run(request, directory: output, session: session)
+                    let response: CADResponse
+                    do {
+                        response = try CADWorker.run(request, directory: output, session: session)
+                    } catch CADIssue.engine(let code, let detail) {
+                        // A failed native blend or STEP round-trip must not lose the valid blank.
+                        guard ["upper_fillet", "invalid", "mesh", "write", "read", request.action.rawValue].contains(code)
+                        else { throw CADIssue.engine(code, detail) }
+                        var plain = request
+                        if request.autoJunction && (request.action == .guideSleeve || request.plannedSleeve != nil) {
+                            plain.autoJunction = false
+                            if request.action == .guideSleeve { plain.values[3] = 0 }
+                            else { plain.plannedSleeve?[3] = 0 }
+                        } else if request.roundUpper && [.surfacePatch, .surfaceArch, .paintSolid].contains(request.action) {
+                            plain.roundUpper = false
+                        } else { throw CADIssue.engine(code, detail) }
+                        var fallback = try CADWorker.run(plain, directory: output, session: session)
+                        if !plain.roundUpper { fallback.rimRadii = [0] }
+                        response = fallback
+                    }
                     if let destination {
                         let file = output.appendingPathComponent("export.step")
                         try Data(contentsOf: file, options: .mappedIfSafe).write(to: destination, options: .atomic)
@@ -398,7 +456,10 @@ final class CADWorkspace: ObservableObject {
                 }
                 let incoming: [CADBody] = (response.bodies ?? []).enumerated().compactMap { index, item in
                     let feature = features.indices.contains(index) ? features[index] : nil
-                    let record = CADBody.Record(id: nextID, name: item.name, bounds: item.bounds, feature: feature)
+                    let bone = [.paintSolid, .surfacePatch].contains(request.action)
+                        ? bodies.first { $0.files.step.path == request.inputs.first?.path }?.id : nil
+                    let revision = item.source.flatMap { request.inputs.indices.contains($0) ? request.inputs[$0].revision : nil }
+                    let record = CADBody.Record(id: nextID, name: item.name, bounds: item.bounds, feature: feature, anatomyID: bone, importRevision: revision)
                     guard record.isValid, item.volume.isFinite, item.volume > 0 else { return nil }
                     nextID += 1
                     return CADBody(record: record, files: CADBody.Files(folder: output, prefix: String(index)))
@@ -418,6 +479,10 @@ final class CADWorkspace: ObservableObject {
                 if previewsSolid {
                     guard failures.isEmpty else { status = CADIssue.message("invalid"); return }
                     modelPreviewSources = previewSources
+                    junctionRadius = response.junctionRadius
+                    contactArea = response.contactArea
+                    rimRadii = response.rimRadii
+                    guideDimensions = response.guideDimensions
                     modelPreview = incoming
                     status = nil
                     committed = true
@@ -447,7 +512,7 @@ final class CADWorkspace: ObservableObject {
                     let byID = Dictionary(uniqueKeysWithValues: zip(bodies.filter { ids.contains($0.id) }, incoming).map {
                         (old, new) in
                         (old.id, CADBody(record: .init(id: old.id, name: old.name, bounds: new.record.bounds,
-                                                       hidden: old.hidden, feature: new.record.feature), files: new.files))
+                                                       hidden: old.hidden, feature: new.record.feature, anatomyID: old.record.anatomyID, importRevision: old.record.importRevision), files: new.files))
                     })
                     replacement = bodies.map { byID[$0.id] ?? $0 }
                 } else if let id = ids.first, ids.count == 1, incoming.count == 1, request.action != .split,
@@ -455,7 +520,7 @@ final class CADWorkspace: ObservableObject {
                     replacement = bodies.map { item in
                         item.id == id
                             ? CADBody(record: .init(id: old.id, name: old.name, bounds: new.record.bounds,
-                                                    hidden: old.hidden, feature: new.record.feature), files: new.files)
+                                                    hidden: old.hidden, feature: new.record.feature, anatomyID: old.record.anatomyID, importRevision: old.record.importRevision), files: new.files)
                             : item
                     }
                 } else {
@@ -499,8 +564,17 @@ final class CADWorkspace: ObservableObject {
         return preview.pieces.map(\.id)
     }
 
+    func clearOperationStatus() {
+        guard !busy, status != nil else { return }
+        status = nil
+    }
+
     func discardModelPreview() {
         guard !busy, let first = modelPreview?.first else { return }
+        junctionRadius = nil
+        contactArea = nil
+        rimRadii = nil
+        guideDimensions = nil
         modelPreview = nil
         modelPreviewSources = []
         try? FileManager.default.removeItem(at: first.files.step.deletingLastPathComponent())
@@ -516,7 +590,7 @@ final class CADWorkspace: ObservableObject {
         let updated: [CADBody], ids: [Int]
         if let source = modelPreviewSources.first, modelPreviewSources.count == 1, preview.count == 1 {
             let record = CADBody.Record(id: source.id, name: source.name,
-                                        bounds: first.record.bounds, hidden: source.hidden)
+                                        bounds: first.record.bounds, hidden: source.hidden, anatomyID: source.record.anatomyID)
             updated = bodies.map { $0.id == source.id ? CADBody(record: record, files: first.files) : $0 }
             ids = [source.id]
         } else {
@@ -524,6 +598,10 @@ final class CADWorkspace: ObservableObject {
             ids = preview.map(\.id)
         }
         batches.insert(first.files.step.deletingLastPathComponent())
+        junctionRadius = nil
+        contactArea = nil
+        rimRadii = nil
+        guideDimensions = nil
         modelPreview = nil
         modelPreviewSources = []
         commit(updated)
@@ -567,6 +645,7 @@ struct CADPolyline: Decodable {
 struct CADDisplay {
     struct Body {
         let node: SCNNode
+        let mesh: PreviewMesh
         let edges: [Int: [SIMD3<Float>]]
 
         func closestEdge(to position: SIMD3<Float>, tolerance: Float) -> Int? {
@@ -606,7 +685,7 @@ struct CADDisplay {
         if let wire = makeWire(Array(edges.values), color: NSColor(white: 0.08, alpha: 0.75), name: "meshEdges") {
             display.node.addChildNode(wire)
         }
-        return Body(node: display.node, edges: edges)
+        return Body(node: display.node, mesh: mesh, edges: edges)
     }
 
     static func makeWire(_ paths: [[SIMD3<Float>]], color: NSColor, name: String) -> SCNNode? {

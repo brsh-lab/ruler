@@ -76,6 +76,7 @@ struct CADOverlay: Equatable {
     struct Surface: Equatable {
         let points: [SIMD3<Float>]
         let triangles: [UInt32]
+        var shaded = false
     }
 
     struct Paint: Equatable {
@@ -87,6 +88,7 @@ struct CADOverlay: Equatable {
     struct Brush: Equatable {
         let radius: Float
         let erasing: Bool
+        var orbitOnly = false
     }
 
     var gizmo: CADGizmo? = nil
@@ -194,6 +196,7 @@ struct CADSketch: Codable, Equatable {
     var offset = 0.0
     var points: [SIMD2<Double>] = []
     var smooth = true
+    var periodicSpline: Bool? = nil
     var planeID: UUID? = nil
     var normal: SIMD3<Double> { simd_normalize(simd_cross(right, up)) }
     var center: SIMD3<Double> { origin + normal * offset }
@@ -217,6 +220,12 @@ struct CADSketch: Codable, Equatable {
             guard smooth, count >= 3 else { return [a, b] }
             let previous = index > 0 ? points[index - 1] : (closed ? points[count - 1] : a)
             let following = index + 2 < count ? points[index + 2] : (closed ? points[(index + 2) % count] : b)
+            if closed && periodicSpline == true {
+                // Uniform cubic B-spline span in Bézier form, including the closing seam.
+                let start = (previous + a * 4 + b) / 6
+                let end = (a + b * 4 + following) / 6
+                return [start, (a * 2 + b) / 3, (a + b * 2) / 3, end]
+            }
             // Restrict handles on unevenly spaced points to avoid loops near close vertices.
             func handle(_ direction: SIMD2<Double>) -> SIMD2<Double> {
                 let length = simd_length(direction)
@@ -462,5 +471,77 @@ struct CADPose {
         handle = next
         if let direction { axis = direction }
         else if case .ring(let worldAxis) = next { axis = worldAxis.vector }
+    }
+}
+
+// Tessellate only triangles near the brush boundary, in model millimetres.
+// A depth-tested mesh follows the bone when orbiting, unlike a screen-space stroke.
+enum CADPaintMask {
+    private struct Stamp {
+        let center: SIMD3<Float>
+        let normal: SIMD3<Float>
+        let radius: Float
+        let erase: Bool
+    }
+
+    static func make(mesh: PreviewMesh, frame: PreviewMesh.Frame, strokes: [CADPaintStroke]) -> CADOverlay.Surface? {
+        let stamps = strokes.reversed().flatMap { stroke in
+            stroke.points.reversed().map {
+                Stamp(center: SIMD3<Float>($0.position), normal: SIMD3<Float>($0.normal),
+                      radius: Float(stroke.radius), erase: stroke.erase)
+            }
+        }
+        guard !stamps.isEmpty else { return nil }
+        var low = SIMD3<Float>(repeating: .infinity), high = -low
+        for stamp in stamps {
+            low = simd_min(low, stamp.center - stamp.radius)
+            high = simd_max(high, stamp.center + stamp.radius)
+        }
+        var vertices: [SIMD3<Float>] = []
+        func visit(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>,
+                   _ normal: SIMD3<Float>, _ candidates: [Stamp], _ depth: Int) {
+            guard !Task.isCancelled, vertices.count < 600_000 else { return }
+            let center = (a + b + c) / 3
+            let extent = max(simd_distance(a, center), simd_distance(b, center), simd_distance(c, center))
+            var nearby: [Stamp] = []
+            var paint: Bool?
+            for stamp in candidates {
+                let d = simd_distance(stamp.center, center)
+                if d > extent + stamp.radius || simd_dot(normal, stamp.normal) < 0.1 { continue }
+                if paint == nil && d <= stamp.radius { paint = !stamp.erase }
+                if d + extent <= stamp.radius {
+                    if nearby.isEmpty {
+                        if !stamp.erase { vertices += [a,b,c].map { ($0 + normal * 0.012 - frame.center) * (2 / frame.diameter) } }
+                        return
+                    }
+                    nearby.append(stamp)
+                    break
+                }
+                nearby.append(stamp)
+            }
+            guard let first = nearby.first else { return }
+            if depth >= 10 || extent < min(0.13, first.radius * 0.09) {
+                if paint == true { vertices += [a,b,c].map { ($0 + normal * 0.012 - frame.center) * (2 / frame.diameter) } }
+                return
+            }
+            let ab = (a+b)/2, bc = (b+c)/2, ca = (c+a)/2
+            visit(a,ab,ca,normal,nearby,depth+1)
+            visit(ab,b,bc,normal,nearby,depth+1)
+            visit(ca,bc,c,normal,nearby,depth+1)
+            visit(ab,bc,ca,normal,nearby,depth+1)
+        }
+        for i in stride(from: 0, to: mesh.triangles.count, by: 3) {
+            if Task.isCancelled { return nil }
+            let a = mesh.points[Int(mesh.triangles[i])]
+            let b = mesh.points[Int(mesh.triangles[i+1])]
+            let c = mesh.points[Int(mesh.triangles[i+2])]
+            let lo = simd_min(a, simd_min(b,c)), hi = simd_max(a, simd_max(b,c))
+            if hi.x < low.x || hi.y < low.y || hi.z < low.z || lo.x > high.x || lo.y > high.y || lo.z > high.z { continue }
+            let cross = simd_cross(b-a,c-a)
+            guard simd_length_squared(cross) > 1e-18 else { continue }
+            visit(a,b,c,simd_normalize(cross),stamps,0)
+        }
+        guard !vertices.isEmpty else { return nil }
+        return .init(points: vertices, triangles: Array(0..<UInt32(vertices.count)), shaded: true)
     }
 }

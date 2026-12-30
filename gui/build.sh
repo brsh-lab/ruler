@@ -14,7 +14,7 @@ make -j2 all >&2
 
 binaries=(ou-patch-step ou-profile ou-global ou-bounds ou-check ou-nurbs ou-nurbs-verify ou-nurbs-fit ou-deviation)
 scripts=(profile_solid.py socket_quad.py convert.py verify_global.py check_remesh.py check_step.py check_occt.py quadriflow_cage.py planar_step.py stl_seams.py internal_sheet.py check_internal_sheet.py assemble_step.py cad_workspace.py dicom_volume.py dicom_segment.py)
-sources=(gui/App.swift gui/QuadPreview.swift gui/OrientationCube.swift gui/SelectionContour.swift gui/Project.swift gui/Deviation.swift gui/Presentation.swift gui/Measurements.swift gui/MeasureView.swift gui/Branding.swift gui/InterfaceLanguage.swift gui/Drafting.swift gui/DraftingView.swift gui/DraftingCanvas.swift gui/DraftingEdges.swift gui/BodyColor.swift gui/Settings.swift gui/SectionPreview.swift gui/MeasureConstruction.swift gui/MeasureCommands.swift gui/CADWorkspace.swift gui/CADInteraction.swift gui/CADConstruction.swift gui/CADCutGuide.swift gui/CADView.swift gui/DICOMView.swift gui/DICOMPlanning.swift gui/DICOMSegmentation.swift gui/DICOMSliceView.swift gui/DICOMVolume.swift gui/ScrewTrajectoryEditor.swift)
+sources=(gui/App.swift gui/QuadPreview.swift gui/OrientationCube.swift gui/SelectionContour.swift gui/Project.swift gui/Deviation.swift gui/Presentation.swift gui/Measurements.swift gui/MeasureView.swift gui/Branding.swift gui/InterfaceLanguage.swift gui/Drafting.swift gui/DraftingView.swift gui/DraftingCanvas.swift gui/DraftingEdges.swift gui/BodyColor.swift gui/Settings.swift gui/SectionPreview.swift gui/MeasureConstruction.swift gui/MeasureCommands.swift gui/CADWorkspace.swift gui/CADInteraction.swift gui/CADConstruction.swift gui/CADCutGuide.swift gui/CADView.swift gui/DICOMView.swift gui/DICOMPlanning.swift gui/DICOMSegmentation.swift gui/SegmentationPicker.swift gui/DICOMSliceView.swift gui/DICOMVolume.swift gui/ScrewTrajectoryEditor.swift)
 fonts=(gui/Fonts/*.ttf gui/Fonts/*-OFL.txt)
 localization=gui/ru.lproj/Localizable.strings
 cad_python=""
@@ -23,7 +23,7 @@ if [[ -x "$project/build/cad-runtime/bin/python3" ]]; then
 fi
 dicom_identity="$(./gui/dicom-runtime.sh --identity)"
 fingerprint="$(
-    { printf '%s\n' "$cad_python" "$dicom_identity"; shasum -a 256 gui/build.sh gui/dicom-runtime.sh tools/dicom_python.c gui/Info.plist gui/Ruler.icns gui/Ruler.png "$localization" "${sources[@]}" "${fonts[@]}" \
+    { printf '%s\n' "$cad_python" "$dicom_identity"; shasum -a 256 examples/Guide-demo.step gui/build.sh gui/dicom-runtime.sh tools/dicom_python.c gui/Info.plist gui/Ruler.icns gui/Ruler.png "$localization" "${sources[@]}" "${fonts[@]}" \
         "${binaries[@]/#/build/}" "${scripts[@]/#/tools/}" ; } | shasum -a 256 | cut -d ' ' -f 1
 )"
 marker="$app/Contents/Resources/build-fingerprint"
@@ -41,7 +41,7 @@ if [[ -n "$cad_python" ]]; then
     printf '%s\n' "$cad_python" > "$runtime/cad-python-path"
 fi
 cp "$project/gui/Info.plist" "$bundle/Info.plist"
-cp gui/Ruler.icns gui/Ruler.png "$bundle/Resources/"
+cp examples/Guide-demo.step gui/Ruler.icns gui/Ruler.png "$bundle/Resources/"
 cp "${fonts[@]}" "$bundle/Resources/Fonts/"
 mkdir -p "$bundle/Resources/ru.lproj"
 cp "$localization" "$bundle/Resources/ru.lproj/"

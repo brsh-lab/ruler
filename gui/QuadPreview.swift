@@ -288,14 +288,8 @@ struct PreviewMesh {
         return Frame(center: lo + span * 0.5, diameter: diameter)
     }
 
-    func makeDisplay(in reference: Frame? = nil, part: Int? = nil) throws -> Display {
-        let frame = try reference ?? Self.frame(for: [self])
-        let local = points.map { ($0 - frame.center) / frame.diameter * 2 }
-        guard local.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
-            throw PreviewError.badGeometry
-        }
-        let vertices = PreviewSurface.source(local, as: .vertex)
-        var normals = Array(repeating: SIMD3<Float>.zero, count: points.count)
+    static func normals(_ local: [SIMD3<Float>], _ triangles: [UInt32]) -> SCNGeometrySource {
+        var normals = Array(repeating: SIMD3<Float>.zero, count: local.count)
         for i in stride(from: 0, to: triangles.count, by: 3) {
             let a = Int(triangles[i]), b = Int(triangles[i + 1]), c = Int(triangles[i + 2])
             let normal = simd_cross(local[b] - local[a], local[c] - local[a])
@@ -303,10 +297,20 @@ struct PreviewMesh {
             normals[b] += normal
             normals[c] += normal
         }
-        let normalSource = PreviewSurface.source(normals.map {
+        return PreviewSurface.source(normals.map {
             simd_length_squared($0) > 0 ? simd_normalize($0) : SIMD3(0, 0, 1)
         }, as: .normal)
 
+    }
+
+    func makeDisplay(in reference: Frame? = nil, part: Int? = nil) throws -> Display {
+        let frame = try reference ?? Self.frame(for: [self])
+        let local = points.map { ($0 - frame.center) / frame.diameter * 2 }
+        guard local.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
+            throw PreviewError.badGeometry
+        }
+        let vertices = PreviewSurface.source(local, as: .vertex)
+        let normalSource = Self.normals(local, triangles)
         let triangleData = triangles.withUnsafeBytes { Data($0) }
         let surface = SCNGeometry(sources: [vertices, normalSource],
                                   elements: [SCNGeometryElement(data: triangleData, primitiveType: .triangles,
@@ -827,6 +831,7 @@ final class ModelView: SCNView, NSTextFieldDelegate {
     private var lastCADTracePoint: CGPoint?
     private var surfaceWire: SCNNode?
     private var cadMiddleStart: CGPoint?
+    private var orbitingTrace = false
     private var orbitPivot: SIMD3<Float>?
     private var cadOverlayView: CADOverlayView?
     private var cadOverlay: CADOverlay?
@@ -1096,15 +1101,16 @@ final class ModelView: SCNView, NSTextFieldDelegate {
     }
 
     private func makeCADPreview(_ surface: CADOverlay.Surface, color: NSColor) -> SCNNode {
-        let points = SCNGeometrySource(vertices: surface.points.map { SCNVector3($0.x, $0.y, $0.z) })
-        let geometry = SCNGeometry(sources: [points],
+        let points = PreviewSurface.source(surface.points, as: .vertex)
+        let normals = PreviewMesh.normals(surface.points, surface.triangles)
+        let geometry = SCNGeometry(sources: [points, normals],
                                    elements: [SCNGeometryElement(indices: surface.triangles, primitiveType: .triangles)])
         let material = SCNMaterial()
-        material.lightingModel = .constant
+        material.lightingModel = .lambert
         material.diffuse.contents = color
-        material.transparency = 0.30
+        material.transparency = surface.shaded ? 0.94 : 0.40
         material.isDoubleSided = true
-        material.writesToDepthBuffer = false
+        material.writesToDepthBuffer = surface.shaded
         geometry.materials = [material]
         let node = SCNNode(geometry: geometry)
         node.categoryBitMask = 2
@@ -1210,8 +1216,8 @@ final class ModelView: SCNView, NSTextFieldDelegate {
 
     private func positionBrushCursor() {
         guard let canvas = cadOverlayView else { return }
-        let target = controls.state.target
-        guard let brush = cadOverlay?.brush, let point = brushCursorPoint, bounds.contains(point),
+        guard let brush = cadOverlay?.brush, !brush.orbitOnly, let point = brushCursorPoint, bounds.contains(point),
+              let target = traceHit(at: point)?.position,
               let center = project(target), let edge = project(target + controls.right * brush.radius) else {
             canvas.setBrushCursor(center: nil)
             return
@@ -1378,6 +1384,12 @@ final class ModelView: SCNView, NSTextFieldDelegate {
             return
         }
         if let cadTrace {
+            orbitingTrace = event.modifierFlags.contains(.option) || cadOverlay?.brush?.orbitOnly == true
+            if orbitingTrace {
+                orbitPivot = traceHit(at: location)?.position ?? controls.state.target
+                moveBrushCursor(to: nil)
+                return
+            }
             moveBrushCursor(to: location)
             lastCADTracePoint = location
             cadTrace(.begin(traceHit(at: location)))
@@ -1418,6 +1430,10 @@ final class ModelView: SCNView, NSTextFieldDelegate {
         let end = convert(event.locationInWindow, from: nil)
         if measureBrush != nil {
             updateMeasureBrush(to: end)
+            return
+        }
+        if orbitingTrace {
+            controls.rotate(dx: Float(event.deltaX), dy: Float(event.deltaY), around: orbitPivot)
             return
         }
         if cadTrace != nil {
@@ -1461,6 +1477,13 @@ final class ModelView: SCNView, NSTextFieldDelegate {
         if measureBrush != nil {
             updateMeasureBrush(to: location)
             lastMeasureBrushPoint = nil
+            return
+        }
+        if orbitingTrace {
+            orbitingTrace = false
+            orbitPivot = nil
+            lastCADTracePoint = nil
+            moveBrushCursor(to: location)
             return
         }
         if cadTrace != nil {

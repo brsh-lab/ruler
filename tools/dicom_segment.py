@@ -18,6 +18,29 @@ VERTEBRAE = {
 }
 
 
+TARGETS = {
+    **VERTEBRAE, "vertebrae_S1": "S1",
+    **{f"{part}_{side}": f"{part}_{side}"
+       for part in ("femur", "hip", "humerus", "scapula", "clavicula")
+       for side in ("left", "right")},
+    **{f"rib_{side}_{n}": f"rib_{side}_{n}"
+       for side in ("left", "right") for n in range(1, 13)},
+    **{part: part for part in ("sternum", "costal_cartilages", "skull")},
+}
+
+
+def read_targets(worker):
+    path = worker / "targets.json"
+    if not path.exists():
+        return VERTEBRAE
+    labels = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(labels, list) or not labels
+            or any(not isinstance(label, str) or label not in TARGETS for label in labels)
+            or len(set(labels)) != len(labels)):
+        raise ValueError("Invalid segmentation targets")
+    return {label: TARGETS[label] for label in labels}
+
+
 def prepare_weights(quality):
     from totalsegmentator.config import get_weights_dir
     from totalsegmentator.libs import download_pretrained_weights
@@ -110,17 +133,139 @@ def reconstruct_segmentation(source, series, worker, quality, robust=False):
             return sequential(self, inputs, outputs, **options)
         nnUNetPredictor.predict_from_files = predict
     subset = "roi_subset_robust" if robust else "roi_subset"
-    python_api.totalsegmentator(nifti, output, task="total", **{subset: list(VERTEBRAE)},
+    python_api.totalsegmentator(nifti, output, task="total", **{subset: list(read_targets(worker))},
                                fast=quality == "fast", device=device, nr_thr_saving=1)
     return output
 
 
-def export_surfaces(mask_directory, output_directory):
+def mask_errors(surface, geometry, pixels):
+    """Count changed voxel centres in the original, possibly oblique CT grid."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    from vtkmodules.vtkCommonTransforms import vtkTransform
+    from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
+    from vtkmodules.vtkImagingStencil import vtkPolyDataToImageStencil, vtkImageStencilToImage
+
+    inverse = vtkTransform()
+    inverse.SetMatrix(geometry)
+    inverse.Inverse()
+    grid = vtkTransformPolyDataFilter()
+    grid.SetTransform(inverse)
+    grid.SetInputData(surface)
+    stencil = vtkPolyDataToImageStencil()
+    stencil.SetInputConnection(grid.GetOutputPort())
+    z, y, x = pixels.shape
+    stencil.SetOutputWholeExtent(0, x-1, 0, y-1, 0, z-1)
+    image = vtkImageStencilToImage()
+    image.SetInputConnection(stencil.GetOutputPort())
+    image.SetInsideValue(1)
+    image.SetOutsideValue(0)
+    image.SetOutputScalarTypeToUnsignedChar()
+    image.Update()
+    restored = vtk_to_numpy(image.GetOutput().GetPointData().GetScalars()).reshape(pixels.shape)
+    return int(np.count_nonzero(restored != pixels))
+
+
+def write_surface(surface, path):
+    from vtkmodules.vtkIOGeometry import vtkSTLWriter
+    writer = vtkSTLWriter()
+    writer.SetFileTypeToBinary()
+    writer.SetHeader("BRSH Ruler / 3D Slicer. SPACE=LPS")
+    writer.SetFileName(str(path))
+    writer.SetInputData(surface)
+    if writer.Write() != 1:
+        raise RuntimeError("Could not write surface")
+
+
+def preserves_shells(original, candidate):
+    import subprocess
+    from verify_global import stl_topology
+    try:
+        a, b = stl_topology(original), stl_topology(candidate)
+        if (not a["closed_oriented_edges"] or not b["closed_oriented_edges"]
+                or a["components"] != 1 or b["components"] != 1 or a["euler"] != b["euler"]
+                or a["signed_volume_mm3"] * b["signed_volume_mm3"] <= 0):
+            return False
+        tool = Path(__file__).resolve().parents[1] / "build/ou-check"
+        return subprocess.run([tool, candidate, candidate.with_suffix(".json")],
+                              stdout=subprocess.DEVNULL, timeout=30).returncode == 0
+    except (ValueError, AssertionError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def prepare_step_mesh(surface, reference, clipped):
+    """Build a disposable QuadriFlow seed. Never replace the patient-space STL."""
+    import hashlib
+    import subprocess
+    from vtkmodules.vtkFiltersCore import vtkDecimatePro, vtkQuadricDecimation
+    from vtkmodules.vtkIOGeometry import vtkSTLWriter
+    from verify_global import stl_topology
+
+    report = {"clipped": clipped, "faces": surface.GetNumberOfPolys(), "seed_faces": 0}
+    directory = reference.parent / "step-seeds"
+    directory.mkdir(exist_ok=True)
+    tools = Path(__file__).resolve().parents[1] / "build"
+    try:
+        topology = stl_topology(reference)
+        report["components"] = topology["components"]
+        if not topology["closed_oriented_edges"] or topology["components"] != 1:
+            report["review"] = True
+            return report
+        if clipped or report["faces"] < 4000:
+            return report
+        with TemporaryDirectory(dir=directory) as work:
+            folder = Path(work)
+            def passed(tool, *args):
+                result = subprocess.run([tools / tool, *args, folder / (tool + ".json")],
+                                        stdout=subprocess.DEVNULL, timeout=30)
+                return result.returncode == 0
+
+            if not passed("ou-check", reference):
+                report["review"] = True
+                return report
+            for reduction in (0.65, 0.5, 0.25):
+                reducer = vtkDecimatePro() if reduction == 0.65 else vtkQuadricDecimation()
+                reducer.SetInputData(surface)
+                if isinstance(reducer, vtkDecimatePro):
+                    reducer.PreserveTopologyOn()
+                    reducer.SplittingOff()
+                    reducer.BoundaryVertexDeletionOff()
+                reducer.SetTargetReduction(reduction)
+                reducer.Update()
+                reduced = reducer.GetOutput()
+                if not 0 < reduced.GetNumberOfPolys() < 0.9 * report["faces"]:
+                    continue
+                folder = Path(work) / str(reduction)
+                folder.mkdir()
+                seed = folder / "seed.stl"
+                writer = vtkSTLWriter()
+                writer.SetFileTypeToBinary()
+                writer.SetFileName(str(seed))
+                writer.SetInputData(reduced)
+                if writer.Write() != 1:
+                    continue
+                new = stl_topology(seed)
+                if (not new["closed_oriented_edges"] or new["components"] != 1
+                        or new["euler"] != topology["euler"]
+                        or new["signed_volume_mm3"] * topology["signed_volume_mm3"] <= 0):
+                    continue
+                if passed("ou-check", seed) and passed("ou-bounds", reference, seed, "0.12"):
+                    key = hashlib.sha256(reference.read_bytes()).hexdigest()
+                    seed.replace(directory / (key + ".stl"))
+                    report.update(seed_faces=new["faces"], seed_limit_mm=0.12)
+                    break
+    except (AssertionError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+        report["review"] = True
+        print("STEP seed skipped:", type(error).__name__, flush=True)
+    return report
+
+
+def export_surfaces(mask_directory, output_directory, prepare_step=False, targets=None):
     import numpy as np
     import SimpleITK as sitk
     from vtkmodules.util.numpy_support import numpy_to_vtk
     from vtkmodules.vtkCommonMath import vtkMatrix4x4
-    from vtkmodules.vtkIOGeometry import vtkSTLWriter
+    import vtkmodules.vtkCommonDataModel  # Register vtkImageData before Slicer wraps its subclass.
     from vtkSegmentationCorePython import (
         vtkBinaryLabelmapToClosedSurfaceConversionRule,
         vtkOrientedImageData,
@@ -133,7 +278,8 @@ def export_surfaces(mask_directory, output_directory):
     source = rule.GetSourceRepresentationName()
     target = rule.GetTargetRepresentationName()
     written = []
-    for label, name in VERTEBRAE.items():
+    reports = {}
+    for label, name in (VERTEBRAE if targets is None else targets).items():
         path = mask_directory / (label + ".nii.gz")
         if not path.is_file():
             continue
@@ -144,6 +290,7 @@ def export_surfaces(mask_directory, output_directory):
             continue
         low = tuple(int(axis[0]) for axis in axes)
         size = tuple(int(axis[-1]) + 1 - start for axis, start in zip(axes, low))
+        clipped = any(start == 0 or start + n == total for start, n, total in zip(low, size, mask.GetSize()))
         del foreground
         mask = sitk.ConstantPad(sitk.RegionOfInterest(mask, size, low), [1]*3, [1]*3, 0)
         pixels = np.ascontiguousarray(sitk.GetArrayViewFromImage(mask))
@@ -159,30 +306,48 @@ def export_surfaces(mask_directory, output_directory):
                 geometry.SetElement(row, column, direction[3 * row + column] * step)
         labelmap.SetGeometryFromImageToWorldMatrix(geometry)
 
-        segment = vtkSegment()
-        segment.SetName(name)
-        segment.SetLabelValue(1)
-        segment.AddRepresentation(source, labelmap)
-        if not rule.Convert(segment):
-            raise RuntimeError(f"Slicer failed to build closed surface for {name}")
-        surface = segment.GetRepresentation(target)
-        if surface is None or surface.GetNumberOfPolys() == 0:
-            raise RuntimeError(f"Slicer generated an empty surface for {name}")
+        def reconstruct(factor):
+            # Each trial starts from the same label map, never a smoothed mesh.
+            rule.SetConversionParameter("Smoothing factor", str(factor))
+            segment = vtkSegment()
+            segment.SetName(name)
+            segment.SetLabelValue(1)
+            segment.AddRepresentation(source, labelmap)
+            if not rule.Convert(segment):
+                raise RuntimeError(f"Slicer failed to build closed surface for {name}")
+            mesh = segment.GetRepresentation(target)
+            if mesh is None or mesh.GetNumberOfPolys() == 0:
+                raise RuntimeError(f"Slicer generated an empty surface for {name}")
+            return mesh
 
         filename = name + ".stl"
-        writer = vtkSTLWriter()
-        writer.SetFileTypeToBinary()
-        writer.SetHeader("BRSH Ruler / 3D Slicer. SPACE=LPS")
-        writer.SetFileName(str(output_directory / filename))
-        writer.SetInputData(surface)
-        if writer.Write() != 1:
-            raise RuntimeError(f"Could not write surface for {name}")
+        path = output_directory / filename
+        surface = reconstruct(0.75)
+        write_surface(surface, path)
+        if prepare_step:
+            initial = errors = mask_errors(surface, geometry, pixels)
+            if not clipped and initial > 0.005 * np.count_nonzero(pixels):
+                candidate = reconstruct(0.45)
+                changed = mask_errors(candidate, geometry, pixels)
+                if changed < initial * 0.8:
+                    with TemporaryDirectory(dir=output_directory) as work:
+                        trial = Path(work) / filename
+                        write_surface(candidate, trial)
+                        if preserves_shells(path, trial):
+                            trial.replace(path)
+                            surface, errors = candidate, changed
         with (output_directory / filename).open("rb") as stl:
             header = stl.read(84)
             count = int.from_bytes(header[80:84], "little")
             if not count or os.fstat(stl.fileno()).st_size != 84 + 50 * count:
                 raise RuntimeError(f"Incomplete STL for {name}")
         written.append(filename)
+        if prepare_step:
+            reports[name] = prepare_step_mesh(surface, path, clipped)
+            reports[name].update(original_errors=initial, mask_errors=errors,
+                                 foreground=int(np.count_nonzero(pixels)))
+    if prepare_step:
+        (output_directory / "quality.json").write_text(json.dumps(reports), encoding="utf-8")
     return written
 
 
@@ -208,9 +373,11 @@ def main():
         masks = reconstruct_segmentation(Path(source), series, Path(worker), quality, robust=action == "retry")
         if action != "segment":
             return
-        models = export_surfaces(masks, destination)
-    elif action == "surface":
-        models = export_surfaces(Path(arguments[0]), destination)
+        models = export_surfaces(masks, destination, targets=read_targets(Path(worker)))
+    elif action in ("surface", "surface-step"):
+        masks = Path(arguments[0])
+        models = export_surfaces(masks, destination, prepare_step=action == "surface-step",
+                                 targets=read_targets(masks.parent))
     else:
         raise ValueError("Unknown segmentation command")
     (destination / "surfaces.json").write_text(json.dumps(models), encoding="utf-8")
@@ -222,7 +389,7 @@ def stop(_number, _frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
-    if sys.argv[1:2] in (["segment"], ["predict"], ["retry"], ["prepare"], ["surface"]):
+    if sys.argv[1:2] in (["segment"], ["predict"], ["retry"], ["prepare"], ["surface"], ["surface-step"]):
         import traceback
 
         exit_code = 0

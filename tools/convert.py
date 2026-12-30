@@ -305,7 +305,7 @@ def stl_triangle_count(source):
   return struct.unpack('<I',stream.read(4))[0]
 
 
-def fitted(source, out, tolerance, manifest, normalize=False):
+def fitted(source, out, tolerance, manifest, normalize=False, seed_directory=None):
  blender=Path(os.environ.get('QUADLOOM_BLENDER','/Applications/Blender.app/Contents/MacOS/Blender'))
  if not blender.is_file() or not os.access(blender,os.X_OK):
   raise ConversionError('blender_missing','Blender is required for QuadriFlow')
@@ -360,15 +360,24 @@ def fitted(source, out, tolerance, manifest, normalize=False):
                   quad_refinement_levels=refinement,normalized_quad_coordinates=normalize)
 
  failure=None
- for density in (6000,9000,14000):
-  candidate=out/f'quadri-{density}'
+ # Only the initial quad layout can use a segmentation proxy. Fit and
+ # verify every candidate against the full reference, including retries.
+ layouts=[(source,d) for d in (6000,9000,14000)]
+ if seed_directory:
+  seed=seed_directory/(sha(source)+'.stl')
+  if seed.is_file():
+   layouts.insert(0,(seed,6000))
+ for layout,density in layouts:
+  using_seed=layout!=source
+  candidate=out/('segmentation-seed' if using_seed else f'quadri-{density}')
   candidate.mkdir()
   try:
    stage('quad')
    run(blender,'-b','--factory-startup','-t',threads,'--python-exit-code',1,
-       '-P',ROOT/'tools/quadriflow_cage.py','--',source,candidate/'quad.obj','--quads',density,
+       '-P',ROOT/'tools/quadriflow_cage.py','--',layout,candidate/'quad.obj','--quads',density,
        *(['--normalize'] if normalize else []))
    fit_candidate(candidate,density)
+   manifest['segmentation_seed_used']=using_seed
   except (subprocess.CalledProcessError, ConversionError) as error:
    failure=error
    manifest.setdefault('rejected_targets',[]).append(density)
@@ -439,9 +448,9 @@ def planar(source, out, tolerance, manifest):
                  limitations=['Curved regions retain STL facets'])
 
 
-def fitted_with_planar_fallback(source, out, tolerance, manifest, allow_fallback):
+def fitted_with_planar_fallback(source, out, tolerance, manifest, allow_fallback, seed_directory=None):
  try:
-  fitted(source,out,tolerance,manifest)
+  fitted(source,out,tolerance,manifest,seed_directory=seed_directory)
  except subprocess.CalledProcessError as error:
   failures={'ou-nurbs-verify':('nurbs_tolerance','Smooth NURBS did not pass the distance check'),
             'ou-nurbs-fit':('nurbs_regularity','Smooth NURBS did not pass the regularity check')}
@@ -523,6 +532,7 @@ def main():
  p.add_argument('--fit-cage',action='store_true',help='fit the smooth limit surface to the STL before export')
  p.add_argument('--allow-planar-fallback',action='store_true',
                 help='allow a checked faceted STEP when smooth NURBS fails distance or regularity checks')
+ p.add_argument('--segmentation-seeds',type=Path,help='optional hash-matched layout meshes from DICOM segmentation')
  a=p.parse_args()
  if a.fit_cage and a.quad_cage is None:
   p.error('--fit-cage requires --quad-cage')
@@ -578,7 +588,7 @@ def main():
    manifest.update(external_quad_cage=True,quad_sha256=sha(out/'quad.obj'))
    fit_nurbs(source,out,manifest,a.tolerance,1,['--coons-clamp'],a.fit_cage)
   elif a.mode == 'fitted':
-   fitted_with_planar_fallback(source,out,a.tolerance,manifest,a.allow_planar_fallback)
+   fitted_with_planar_fallback(source,out,a.tolerance,manifest,a.allow_planar_fallback,a.segmentation_seeds)
   elif a.mode == 'quad':
    verified_quad(source, out, a, manifest, a.quads)
    manifest['mode'] = 'quad'

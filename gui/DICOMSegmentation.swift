@@ -1,9 +1,20 @@
 import Foundation
 
 enum DICOMSegmentation {
+    struct SurfaceReport: Decodable, Sendable {
+        let clipped: Bool
+        let faces: Int
+        let seed_faces: Int
+        let original_errors: Int
+        let mask_errors: Int
+        let components: Int?
+        let review: Bool?
+    }
+
     struct Output: Sendable {
         let directory: URL
         let models: [URL]
+        let reports: [String: SurfaceReport]
     }
 
     enum Failure: LocalizedError {
@@ -17,7 +28,7 @@ enum DICOMSegmentation {
             case .surface: ui("Could not create or verify the 3D surfaces.")
             case .masks: ui("TotalSegmentator did not write the expected masks.")
             case .interrupted: ui("The segmentation process was interrupted by the system.")
-            case .empty: ui("TotalSegmentator found no vertebrae in this series.")
+            case .empty: ui("No selected structures found in this series.")
             }
         }
     }
@@ -90,7 +101,7 @@ enum DICOMSegmentation {
         }
     }
 
-    static func run(source: URL, seriesID: String, session: CADWorker.Session,
+    static func run(source: URL, seriesID: String, session: CADWorker.Session, targets: Set<String>, prepareSTEP: Bool,
                     progress: @Sendable (String) async -> Void) async throws -> Output {
         let manager = FileManager.default
         // The nnU-Net worker creates Unix sockets under TMPDIR, which has a short path limit on macOS.
@@ -106,6 +117,9 @@ enum DICOMSegmentation {
         try manager.createDirectory(at: root, withIntermediateDirectories: false, attributes: attributes)
         try manager.createDirectory(at: work, withIntermediateDirectories: false, attributes: attributes)
         try manager.createDirectory(at: output, withIntermediateDirectories: false, attributes: attributes)
+        let selected = Anatomy.labels.filter(targets.contains)
+        guard !selected.isEmpty, selected.count == targets.count else { throw Failure.masks }
+        try JSONEncoder().encode(selected).write(to: work.appendingPathComponent("targets.json"))
         let runtime = try Runtime(directory: work)
         try runtime.run(["probe", "accurate"], session: session, failure: .runtime)
         try runtime.run(["prepare", "accurate"], session: session, failure: .weights)
@@ -113,29 +127,33 @@ enum DICOMSegmentation {
         var names: [String] = []
         for retry in [false, true] {
             if retry && !manager.fileExists(atPath: work.appendingPathComponent("retry-ready").path) { break }
-            await progress(retry ? ui("Retrying with finer localization…") : ui("Segmenting and naming vertebrae…"))
+            await progress(retry ? ui("Retrying with finer localization…") : ui("Segmenting selected structures…"))
             try runtime.run([retry ? "retry" : "predict", "accurate", source.path, seriesID, work.path, output.path],
                             session: session, failure: .prediction)
             let masks = work.appendingPathComponent(retry ? "retry-masks" : "masks")
             guard let files = try? manager.contentsOfDirectory(atPath: masks.path),
                   files.contains(where: { $0.hasSuffix(".nii.gz") }) else { throw Failure.masks }
-            await progress(ui("Building and smoothing 3D surfaces…"))
+            await progress(prepareSTEP ? ui("Checking surfaces and preparing STEP meshes…") : ui("Building and smoothing 3D surfaces…"))
             if retry { try manager.removeItem(at: manifest) }
-            try runtime.run(["surface", "accurate", masks.path, output.path], session: session, failure: .surface)
+            try runtime.run([prepareSTEP ? "surface-step" : "surface", "accurate", masks.path, output.path], session: session, failure: .surface)
             guard let validated = try? JSONDecoder().decode([String].self, from: Data(contentsOf: manifest))
             else { throw Failure.surface }
             names = validated
             if !names.isEmpty { break }
         }
         guard !names.isEmpty else { throw Failure.empty }
-        let validNames = Set(
-            [("C", 7), ("T", 12), ("L", 5)].flatMap { prefix, count in (1...count).map { "\(prefix)\($0).stl" } }
-            + ["Sacrum.stl"]
-        )
+        let validNames = Set(selected.map { Anatomy.name($0) + ".stl" })
         guard names.allSatisfy(validNames.contains), Set(names).count == names.count else { throw Failure.prediction }
         let models = names.map { output.appendingPathComponent($0) }
         guard models.allSatisfy({ manager.isReadableFile(atPath: $0.path) }) else { throw Failure.prediction }
+        var reports: [String: SurfaceReport] = [:]
+        if prepareSTEP {
+            let url = output.appendingPathComponent("quality.json")
+            guard let checked = try? JSONDecoder().decode([String: SurfaceReport].self, from: Data(contentsOf: url)),
+                  Set(checked.keys.map { $0 + ".stl" }) == Set(names) else { throw Failure.surface }
+            reports = checked
+        }
         keepSurfaces = true
-        return Output(directory: root, models: models)
+        return Output(directory: root, models: models, reports: reports)
     }
 }

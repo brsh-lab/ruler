@@ -192,7 +192,7 @@ struct DICOMModelPreview: View {
                                         ForEach(job.rows(in: side).filter { !$0.hidden }) { body in
                                             Button(body.name) { focus(body.id, display: display, size: geometry.size) }
                                         }
-                                    } label: { Text(ui("Vertebrae")) }
+                                    } label: { Text(ui("Structures")) }
                                     .menuStyle(.borderlessButton).fixedSize()
                                 }
                                 Button(ui("Fit All"), systemImage: "viewfinder") {

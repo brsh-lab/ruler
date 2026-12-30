@@ -27,6 +27,10 @@ def test_workspace(directory):
     assert abs(box["bodies"][0]["volume"] - 1000) < 1e-7
     assert (box_folder / "0.obj").stat().st_size > 0
     original = step(box_folder, "Box")
+    _, read_folder = run("readSTEP", original)
+    _, imported = run("import", step(read_folder, "Box"))
+    _, saved = run("export", step(imported, "Box"))
+    assert (saved / "export.step").read_bytes() == original["path"].read_bytes()
     opened, _ = run("import", original, {"name": "Bad file", "path": directory / "missing.step"})
     assert len(opened["bodies"]) == 1 and len(opened["failures"]) == 1
     face = cad.BRepBuilderAPI_MakeFace(
